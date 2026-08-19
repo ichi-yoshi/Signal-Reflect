@@ -1,0 +1,530 @@
+#include "gimmick.h"
+#include "motiondata.h"
+#include "framedata.h"
+#include "SceneGameMain.h"
+#include "MapData.h"
+#include "mydraw.h"
+#include "music.h"
+
+extern SceneGameMain* gSceneGameMain;
+extern Music* gMusic;
+gimmick::gimmick()
+{
+    for(int i = 0; i < MAX_GIMMICK; i++)
+    {
+		gimmickInfo[i].active = false;          // ギミックを無効にする
+        gimmickInfo[i].isPaused = false;        // 停止状態フラグを初期化
+        gimmickInfo[i].pauseTimer = 0;          // 停止時間カウンタを初期化
+        gimmickInfo[i].pauseDuration = 180;     // 3秒間停止（60FPS × 3秒）
+    }                                                    
+    LoadDivGraph("res/gimmick/move_floor/gimick.png", 1, 1, 1, 128, 64, &_cgGimmick[MOTION_GIMMICK_MOVE]);
+
+}
+
+gimmick::~gimmick()
+{
+    DeleteGimmick(gimmickInfo[0].imageHandle);
+}
+
+int gimmick::AddGimmick(int type, int x, int y,int arrow)
+{
+    for(int i = 0; i < MAX_GIMMICK; i++)
+    {
+        if(!gimmickInfo[i].active) // 空いているスロットを探す
+        {
+			gimmickInfo[i].type = type;             // ギミックタイプを設定
+			gimmickInfo[i].x = x;                   // 配置座標Xを設定
+			gimmickInfo[i].y = y;                   // 配置座標Yを設定
+			gimmickInfo[i].active = true;           // ギミックを有効にする
+            gimmickInfo[i].isPaused = false;        // 停止状態フラグを初期化
+            gimmickInfo[i].pauseTimer = 0;          // 停止時間カウンタを初期化
+            gimmickInfo[i].pauseDuration = 600;     // 3秒間停止（60FPS × 3秒）
+
+            switch(type)
+            {
+			case GIMMICK_TYPE_POINT_1://動く床
+            {
+                gimmickInfo[i].w = 128;                         // 画像の幅
+                gimmickInfo[i].h = 64;                          // 画像の高さ
+                gimmickInfo[i].hx = 0;                          // 当たり判定のXオフセット
+                gimmickInfo[i].hy = 0;                          // 当たり判定のYオフセット
+				gimmickInfo[i].motId = MOTION_GIMMICK_MOVE;     // モーションIDを設定
+				gimmickInfo[i].arrow = arrow;                   // 向き(-1:左, 1:右)
+                gimmickInfo[i].canReflect = true;               // 反射可能フラグを設定
+               
+                break;
+            }
+            case GIMMICK_TYPE_POINT_2:
+            {
+                gimmickInfo[i].w = 128;                         // 画像の幅
+                gimmickInfo[i].h = 64;                          // 画像の高さ
+                gimmickInfo[i].hx = 0;                          // 当たり判定のXオフセット
+                gimmickInfo[i].hy = 0;                          // 当たり判定のYオフセット
+                gimmickInfo[i].motId = MOTION_GIMMICK_MOVE;     // モーションIDを設定
+                gimmickInfo[i].arrow = arrow;                   // 向き(-1:左, 1:右)
+                gimmickInfo[i].canReflect = true;               // 反射可能フラグを設定
+                
+                break;
+            }
+            case GIMMICK_TYPE_POINT_3:
+            {
+                gimmickInfo[i].w = 128;                         // 画像の幅
+                gimmickInfo[i].h = 64;                          // 画像の高さ
+                gimmickInfo[i].hx = 0;                          // 当たり判定のXオフセット
+                gimmickInfo[i].hy = 0;                          // 当たり判定のYオフセット
+                gimmickInfo[i].motId = MOTION_GIMMICK_MOVE;     // モーションIDを設定
+                gimmickInfo[i].arrow = arrow;                   // 向き(-1:左, 1:右)
+                gimmickInfo[i].canReflect = true;               // 反射可能フラグを設定
+
+                break;
+            }
+            }
+			gimmickInfo[i].imageHandle = _cgGimmick[type];      // ギミック画像を設定
+            return i;
+        }
+    }
+    return -1; // 追加できなかった場合
+}
+
+// ギミック削除
+void gimmick::DeleteGimmick(int index)
+{
+    if(index >= 0 && index < MAX_GIMMICK) 
+    {
+        gimmickInfo[index].active = false;
+    }
+}
+
+// 指定インデックスの当たり判定矩形を返す
+MYRECT gimmick::GetGimmickRect(int index) const
+{
+    MYRECT rc = { 0, 0, 0, 0 };
+    if(index >= 0 && index < MAX_GIMMICK && gimmickInfo[index].type != GIMMICK_TYPE_NONE)
+    {
+        rc.x = gimmickInfo[index].x + gimmickInfo[index].hx;
+        rc.y = gimmickInfo[index].y + gimmickInfo[index].hy;
+        rc.w = gimmickInfo[index].w;
+        rc.h = gimmickInfo[index].h;
+    }
+    return rc;
+}
+
+// キャラのモーションを変更
+void gimmick::GimmickChangeMotion(int index, int motion)
+{
+    if(gimmickInfo[index].motId != motion)
+    {
+        gimmickInfo[index].motId = motion;
+        gimmickInfo[index].motcnt = 0;
+        gimmickInfo[index].animcnt = 0;
+    }
+}
+
+// 敵の数を返す
+int gimmick::GetGimmickCount() const
+{
+    int count = 0;
+    for(int i = 0; i < MAX_GIMMICK; ++i)
+    {
+        if(gimmickInfo[i].type != GIMMICK_TYPE_NONE)
+        {
+            ++count;
+        }
+    }
+    return count;
+}
+
+
+// 弾とギミックの当たり判定
+void gimmick::CheckBulletGimmickHit()
+{
+    // gSceneGameMain が有効でない場合は何もしない
+    if(!gSceneGameMain) return;
+
+    // プレイヤーの弾（lineInfo）とギミックの当たり判定
+    if(gSceneGameMain->lineInfo._isActive)
+    {
+        for(int i = 0; i < MAX_GIMMICK; i++)
+        {
+            if(!gimmickInfo[i].active || gimmickInfo[i].type == GIMMICK_TYPE_NONE) continue;
+
+            // ギミックの当たり判定矩形を取得
+            MYRECT gimmickRect = GetGimmickRect(i);
+
+            // 弾の位置
+            VECTOR bulletPos = gSceneGameMain->lineInfo.startPos;
+            float bulletRadius = 10.0f; // 弾の当たり判定半径
+
+            // 円と矩形の当たり判定
+            if(IsHitRectCircle((int)bulletPos.x, (int)bulletPos.y, (int)bulletRadius,
+                gimmickRect.x, gimmickRect.y, gimmickRect.w, gimmickRect.h))
+            {
+                if(gimmickInfo[i].canReflect)
+                {
+                    switch(gimmickInfo[i].type)
+                    {
+                    case GIMMICK_TYPE_POINT_1://動く床
+                    {
+                        // ギミックを停止状態にする
+                        gimmickInfo[i].isPaused = true;                           // 停止状態フラグをセット
+                        gimmickInfo[i].pauseTimer = gimmickInfo[i].pauseDuration; // 停止時間をセット
+						gMusic->PlaySE(SE_REFLECT);
+                        break;
+                    }
+                    case GIMMICK_TYPE_POINT_2://動く床
+                    {
+						gMusic->PlaySE(SE_REFLECT);
+                        break;
+                    }
+                    case GIMMICK_TYPE_POINT_3://動く床
+                    {
+
+                        break;
+                    }
+                    }
+                }
+                // 反射処理をギミッククラス内で実行
+                ProcessReflection(i, bulletPos);
+            }
+        }
+    }
+
+    // 敵の弾（reflectBullets）とギミックの当たり判定
+    for(int b = 0; b < gSceneGameMain->_enemy2.MAX_REFLECT_BULLETS; ++b)
+    {
+        if(!gSceneGameMain->_enemy2.reflectBullets[b].active) continue;
+
+        for(int i = 0; i < MAX_GIMMICK; i++)
+        {
+            if(!gimmickInfo[i].active || gimmickInfo[i].type == GIMMICK_TYPE_NONE) continue;
+
+            // ギミックの当たり判定矩形を取得
+            MYRECT gimmickRect = GetGimmickRect(i);
+
+            // 敵の弾の位置
+            VECTOR enemyBulletPos = gSceneGameMain->_enemy2.reflectBullets[b].pos;
+            float enemyBulletRadius = 32.0f; // 敵の弾の当たり判定半径
+
+            // 円と矩形の当たり判定
+            if(IsHitRectCircle((int)enemyBulletPos.x, (int)enemyBulletPos.y, (int)enemyBulletRadius,
+                gimmickRect.x, gimmickRect.y, gimmickRect.w, gimmickRect.h))
+            {
+                if(gimmickInfo[i].canReflect)
+                {
+                    switch(gimmickInfo[i].type)
+                    {
+                    case GIMMICK_TYPE_POINT_1://動く床
+                    {
+                        // ギミックを停止状態にする
+                        gimmickInfo[i].isPaused = true;                           // 停止状態フラグをセット
+                        gimmickInfo[i].pauseTimer = gimmickInfo[i].pauseDuration; // 停止時間をセット
+						gMusic->PlaySE(SE_REFLECT);
+                        break;
+                    }
+                    case GIMMICK_TYPE_POINT_2://動く床
+                    {
+						gMusic->PlaySE(SE_REFLECT);
+                        break;
+                    }
+                    case GIMMICK_TYPE_POINT_3://動く床
+                    {
+                        // 即死処理（必要に応じて）
+                        break;
+                    }
+                    }
+                }
+
+                // 敵の弾の反射処理
+                ProcessEnemyBulletReflection(i, b, enemyBulletPos);
+            }
+        }
+    }
+}
+
+// ギミックでの反射処理
+void gimmick::ProcessReflection(int gimmickIndex, VECTOR bulletPos)
+{
+    if(!gSceneGameMain) return;
+
+    // ギミックの当たり判定矩形を取得
+    MYRECT gimmickRect = GetGimmickRect(gimmickIndex);
+
+    // 反射描画用の設定
+	gSceneGameMain->lineInfo.reflectDrawPos = bulletPos;// 反射開始位置
+	gSceneGameMain->lineInfo.reflectDrawFrame = 8;      // 反射エフェクトの表示フレーム数
+
+    // ギミックとの衝突位置から法線を計算
+    VECTOR hitNormal = CalculateReflectionNormal(gimmickIndex, bulletPos);
+
+    // 反射ベクトルの計算: R = I - 2(N・I)N
+	VECTOR dirVec = gSceneGameMain->lineInfo.dirVec;                // 入射ベクトル
+	float dot = VDot(dirVec, hitNormal);                            // 入射ベクトルと法線の内積
+	VECTOR reflect = VSub(dirVec, VScale(hitNormal, 2.0f * dot));   // 反射ベクトルの計算
+
+	gSceneGameMain->lineInfo.dirVec = VNorm(reflect);                           // 反射ベクトルを正規化
+	gSceneGameMain->lineInfo.reflectDrawDir = gSceneGameMain->lineInfo.dirVec;  // 反射方向を保存
+
+    gSceneGameMain->lineInfo._refcount++;  // 反射回数をカウント
+
+    // 多段ヒット防止
+	gSceneGameMain->lineInfo._noHitFrame = 5;    // 次の5フレームは無敵
+    gSceneGameMain->lineInfo._lastHitChipX = -1; // ギミック用に-1で初期化
+	gSceneGameMain->lineInfo._lastHitChipY = -1; // ギミック用に-1で初期化
+
+    // エフェクトを追加（反射エフェクト）
+    gSceneGameMain->_effect.AddEffect(EFFECT_TYPE_POINT_1, (int)bulletPos.x, (int)bulletPos.y);
+}
+
+// 敵の弾の反射処理
+void gimmick::ProcessEnemyBulletReflection(int gimmickIndex, int bulletIndex, VECTOR bulletPos)
+{
+    if(!gSceneGameMain) return;
+
+    // ギミックとの衝突位置から法線を計算
+    VECTOR hitNormal = CalculateReflectionNormal(gimmickIndex, bulletPos);
+
+    // 敵の弾の反射ベクトルの計算: R = I - 2(N・I)N
+    VECTOR dirVec = gSceneGameMain->_enemy2.reflectBullets[bulletIndex].vel;        // 入射ベクトル
+    VECTOR normalizedDir = VNorm(dirVec);                                           // 正規化された方向ベクトル
+    float speed = VSize(dirVec);                                                   // 元の速度を保存
+
+    float dot = VDot(normalizedDir, hitNormal);                                    // 入射ベクトルと法線の内積
+    VECTOR reflect = VSub(normalizedDir, VScale(hitNormal, 2.0f * dot));           // 反射ベクトルの計算
+
+    // 反射後の速度ベクトルを設定（元の速度を維持）
+    gSceneGameMain->_enemy2.reflectBullets[bulletIndex].vel = VScale(VNorm(reflect), speed);
+
+    // 反射回数を減らす
+    gSceneGameMain->_enemy2.reflectBullets[bulletIndex].reflectCount--;
+
+    // 反射回数が0以下になったら弾を無効化
+    if(gSceneGameMain->_enemy2.reflectBullets[bulletIndex].reflectCount <= 0)
+    {
+        gSceneGameMain->_enemy2.reflectBullets[bulletIndex].active = false;
+    }
+
+    // エフェクトを追加（反射エフェクト）
+    gSceneGameMain->_effect.AddEffect(EFFECT_TYPE_POINT_1, (int)bulletPos.x, (int)bulletPos.y);
+}
+
+// ギミックとの衝突時の法線ベクトルを計算
+VECTOR gimmick::CalculateReflectionNormal(int gimmickIndex, VECTOR bulletPos)
+{
+	MYRECT gimmickRect = GetGimmickRect(gimmickIndex);// ギミックの当たり判定矩形を取得
+	VECTOR hitNormal = VGet(0, 0, 0);                 // 法線ベクトル初期化
+
+    // ギミックの各辺からの距離を計算
+    float distLeft = bulletPos.x - gimmickRect.x;
+    float distRight = (gimmickRect.x + gimmickRect.w) - bulletPos.x;
+    float distTop = bulletPos.y - gimmickRect.y;
+    float distBottom = (gimmickRect.y + gimmickRect.h) - bulletPos.y;
+
+    // 最も近い辺を特定
+    float minDist = min(min(distLeft, distRight), min(distTop, distBottom));
+
+    // 弾の進行方向も考慮して法線を決定
+    VECTOR dirVec = gSceneGameMain->lineInfo.dirVec;
+
+    if(minDist == distLeft && dirVec.x > 0)
+        hitNormal = VGet(-1, 0, 0);  // 左側からの衝突
+    else if(minDist == distRight && dirVec.x < 0)
+        hitNormal = VGet(1, 0, 0);   // 右側からの衝突
+    else if(minDist == distTop && dirVec.y > 0)
+        hitNormal = VGet(0, -1, 0);  // 上側からの衝突
+    else if(minDist == distBottom && dirVec.y < 0)
+        hitNormal = VGet(0, 1, 0);   // 下側からの衝突
+    else
+    {
+        // 角からの衝突の場合、進行方向の反対向きを法線とする
+        hitNormal = VScale(dirVec, -1.0f);
+        hitNormal = VNorm(hitNormal);
+    }
+
+    return hitNormal;
+}
+
+void gimmick::Input()
+{
+    // 何もしない
+}
+
+// キャラのモーション計算
+void gimmick::CheckGimmickMotion()
+{
+    int i;
+    for(i = 0; i < MAX_GIMMICK; i++)
+    {
+
+        if(gimmickInfo[i].type != GIMMICK_TYPE_NONE)
+        {
+            // 停止状態の処理
+            if(gimmickInfo[i].isPaused)
+            {
+				gimmickInfo[i].pauseTimer--;            // 停止時間をカウントダウン
+                if(gimmickInfo[i].pauseTimer <= 0)
+                {
+                    gimmickInfo[i].isPaused = false;    // 停止状態を解除
+                }
+                // 停止中はモーション処理をスキップ
+                continue;
+            }
+
+            int motChg = -1;// モーションを変更する場合、ここに指定する
+            // モーションは変更されないか？
+            if(motChg == -1 || motChg == gimmickInfo[i].motId)
+            {
+                // モーション分移動
+                // mx,myに移動値を得る
+                int mx, my;
+                mx = tblMotion[gimmickInfo[i].motId].item[gimmickInfo[i].motcnt].mx;
+                my = tblMotion[gimmickInfo[i].motId].item[gimmickInfo[i].motcnt].my;
+
+                // 移動してみる
+                gimmickInfo[i].x += mx;
+                gimmickInfo[i].y += my;
+
+                // 移動可能か？当たり判定。移動不可なら中で位置調整
+                //CheckCharaMove(i, mx, my);
+
+                // 今のモーションのままなので、カウンタを進める
+               gimmickInfo[i].animcnt++;
+
+                // モーションの今のフレームは終了したか？
+                if(tblMotion[gimmickInfo[i].motId].item[gimmickInfo[i].motcnt].frameCnt <= gimmickInfo[i].animcnt)
+                {
+                    // 次のフレームへ
+                    gimmickInfo[i].motcnt++;		// モーションの次のフレームへ進める
+                    gimmickInfo[i].animcnt = 0;	// アニメーションカウンタをリセット
+
+                    // 次のフレームはコマンドか？
+                    // コマンドが複数連続で処理できるように、ループをさせておく
+                    int loop = 1;			// コマンドがある限りループする
+                    while(loop == 1)
+                    {
+                        // コマンド分岐
+                        switch(tblMotion[gimmickInfo[i].motId].item[gimmickInfo[i].motcnt].frameId)
+                        {
+                        case CHARA_MOTION_CMD_LOOP:
+                        {	// モーションをループする(frameCntにモーションindex指定)
+                            int motionIndex = tblMotion[gimmickInfo[i].motId].item[gimmickInfo[i].motcnt].frameCnt;		// モーションの先頭に戻す
+                            gimmickInfo[i].motcnt = motionIndex;													// モーションの先頭に戻す
+                            break;
+                        }
+                        case CHARA_MOTION_CMD_MOTION:
+                        {	// 別のモーションへ(frameCntはモーションID)
+                            int motionId = tblMotion[gimmickInfo[i].motId].item[gimmickInfo[i].motcnt].frameCnt;		// モーションID
+                            GimmickChangeMotion(i, motionId);													// モーションを変更
+                            loop = 0;	// ループ終了
+                            break;
+                        }
+                        //case CHARA_MOTION_CMD_PLAYSE:
+                        //{	// 効果音再生(frameCntにSE_xxxx)
+                        //    int seId = tblMotion[enemies[i].motId].item[enemies[i].motcnt].frameCnt;			// SE_xxxxの番号
+                        //    PlaySoundMem(_se[seId], DX_PLAYTYPE_BACK, TRUE);								// 効果音再生
+                        //    Chara[i].motcnt++;																// コマンドを処理したので、motcntを進める
+                        //    break;
+                        //}
+                        /*
+                        case CHARA_MOTION_CMD_xxx:
+                        {
+                        // コマンドを追加する場合は、コマンドを処理したらmotcnt++する
+                            Chara[i].motcnt++;
+                            break;
+                        }
+                        */
+                        default:
+                        {	// コマンドじゃなかったのでループ終了
+                            loop = 0;
+                        }
+                        }
+                    }
+                }
+            }
+
+            // モーションは変更されるか？
+            if(motChg != -1 && motChg != gimmickInfo[i].motId)
+            {
+                // 今と別のモーションに変更
+               GimmickChangeMotion(i, motChg);
+            }
+        }
+    }
+}
+
+
+
+void gimmick::Process()
+{
+    CheckGimmickMotion();
+}
+
+
+void gimmick::Draw(const MATRIX& mView)
+{
+    int x = 0, y = 0;
+    for(int i = 0; i < MAX_GIMMICK; i++)
+    {
+
+
+        if(gimmickInfo[i].active)
+        {
+            // ワールド座標→画面座標に変換
+            VECTOR screenPos = VTransform(VGet(gimmickInfo[i].x, gimmickInfo[i].y, 0), mView);
+            int imageIndex = 0;
+
+            if(gimmickInfo[i].type != GIMMICK_TYPE_NONE)
+            {
+                int frameId = gSceneGameMain->SearchFrame(tblMotion[gimmickInfo[i].motId].item[gimmickInfo[i].motcnt].frameId);
+                int cgId = tblFrame[frameId].cgId;
+                //// エフェクトタイプ毎の描画位置調整を取得
+                //int offsetX, offsetY;
+                //GetDrawOffset(effectInfo[i].type, offsetX, offsetY, effectInfo[i].frame);
+                //VECTOR world = VGet(effectInfo[i].x + offsetX, effectInfo[i].y + offsetY, 0);
+                VECTOR world = VGet(gimmickInfo[i].x, gimmickInfo[i].y, 0);
+
+                if(tblMotion[gimmickInfo[i].motId].mirror_lr == 0)
+                {
+                    // しない
+                    // 描画位置は、基点分ずらした場所
+                    x = gimmickInfo[i].x - tblFrame[frameId].cx;
+                    y = gimmickInfo[i].y - tblFrame[frameId].cy;
+
+                    // ※このx,yはDrawGraph()用に画像の左上になるので、MyDrawModiGraph()の中心位置には合わない
+
+
+                    // 画像の中心をworld座標とするので、サイズ/2だけずらす
+                    world.x += tblFrame[frameId].w / 2;
+                    world.y += tblFrame[frameId].h / 2;
+                    MyDrawModiGraph(mView, world, 1.f, 0.f, tblFrame[frameId].w, tblFrame[frameId].h, _cgGimmick[cgId]);
+                }
+                else
+                {
+                    // する
+                    // 描画位置は、左右反転してから基点分ずらした場所
+                    x = gimmickInfo[i].x - (tblFrame[frameId].w - tblFrame[frameId].cx);
+                    y = gimmickInfo[i].y - tblFrame[frameId].cy;
+
+                    // ※このx,yはDrawGraph()用に画像の左上になるので、MyDrawModiGraph()の中心位置には合わない
+
+                    
+                    // 画像の中心をworld座標とするので、サイズ/2だけずらす
+                    world.x += tblFrame[frameId].w / 2;
+                    world.y += tblFrame[frameId].h / 2;
+                    MyDrawTurnModiGraph(mView, world, 1.f, 0.f, tblFrame[frameId].w, tblFrame[frameId].h, _cgGimmick[cgId]);
+                }
+            }
+
+            ////デバッグ用
+            //// 当たり判定（コリジョン）の可視化
+            //// 半透明の赤い矩形で表示
+            //SetDrawBlendMode(DX_BLENDMODE_ALPHA, 128); // 半透明設定
+            //DrawBox(
+            //    (int)screenPos.x, (int)screenPos.y,
+            //    (int)screenPos.x + gimmickInfo[i].w, (int)screenPos.y + gimmickInfo[i].h,
+            //    GetColor(255, 0, 0), FALSE); // 赤い枠線
+            //SetDrawBlendMode(DX_BLENDMODE_NOBLEND, 0); // ブレンドモードをリセッ
+
+        }
+    }
+
+}

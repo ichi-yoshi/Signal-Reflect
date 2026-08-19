@@ -1,0 +1,2417 @@
+﻿#define	_CRT_SECURE_NO_WARNINGS		
+#include "DxLib.h"
+#include "winmain.h"
+#include "gamemain.h"
+#include "mymath.h"
+#include "mydraw.h"
+#include "SceneGameMain.h"
+#include "SceneGameOver.h"
+#include "gamepad.h"
+#include "Character.h"
+#include "player.h"
+#include "scenegameclear.h"
+ 
+
+SceneGameMain* gSceneGameMain;
+MapData* gMapData; 
+extern Music* gMusic;
+GameRecorder gGameRecorder;
+
+const int LINE_LENGTH =50;
+
+static Music* sSharedBGM = nullptr;
+
+SceneGameMain::SceneGameMain(int x, int y, int respawnflag,int stageNo)
+{
+	gSceneGameMain = this;
+	
+	_respawn_x = x;					// リスポーン座標X
+	_respawn_y = y;					// リスポーン座標Y
+	_respawn_flag = respawnflag;	// リスポーン地点フラグ
+	_gameclear_flag = 0;			// ゲームクリアフラグ
+	stage_NO = stageNo;				//デバック用
+
+	_frameCount = 0;
+	_deathCounted = false;
+
+	// キャラ画像配列の初期化
+	for (int i = 0; i < _PT_CHARA_ALLNUM_; i++) 
+	{
+		_cgChara[i] = -1;
+
+	}
+
+	// 画像の読み出し
+	_cgBg = LoadGraph("res/bg/bg_01.png");
+	_cgBg2 = LoadGraph("res/bg/BG _02.png");
+	LoadDivGraph("res/motion/player/Player_stay.png", 16, 16, 1, 128, 192, &_cgChara[PT_PLAYER_STAND]);		// プレイヤー待機
+	LoadDivGraph("res/motion/player/player_run.png", 41, 41, 1, 128, 192, &_cgChara[PT_PLAYER_RUN]);		// プレイヤー走る
+	LoadDivGraph("res/motion/player/player_charge.png", 16, 16, 1, 128, 192, &_cgChara[PT_PLAYER_CHARGE]);	// スティックモードチャージ中
+	LoadDivGraph("res/motion/player/Player_down.png", 14, 14, 1, 128, 192, &_cgChara[PT_PLAYER_DOWN]);		// プレイヤー死亡
+	LoadDivGraph("res/motion/player/player_fall.png", 7, 7, 1, 224, 288, &_cgChara[PT_PLAYER_JUMP_DOWN]);	// プレイヤージャンプ落下
+
+	if (stageNo >= 1 && stageNo <= 5)
+	{
+		if (!sSharedBGM)
+		{
+			sSharedBGM = new Music();
+			sSharedBGM->LoadBGM(1);  // 1〜5共通
+			sSharedBGM->LoadSE();
+			sSharedBGM->PlayBGM();   // 初回のみ
+		}
+		_music = sSharedBGM;
+	}
+	else 
+	{
+		_music = new Music();
+		_music->LoadBGM(stageNo);
+		_music->LoadSE();
+		_music->PlayBGM();
+	}
+	gMusic = _music;
+
+	
+	_StageNo = stageNo;// ステージ番号をセット
+	//// マップデータの初期化
+	//const auto path = _T("res\\04_platformerB\\");
+	//const auto json = _T("stage4.json");
+	////const auto json = _T("test.json");
+	// マップデータの初期化
+	const auto path = _T("res\\04_platformerB\\");
+	char jsonFile[64];
+	sprintf(jsonFile, "stage%d.json", stageNo); // stageNoに応じたファイル名
+	const auto json = _T(jsonFile);
+
+
+	tiled::TiledMap* tiledMap = tiled::CreateMapData(path, json);
+	_mapData = new MapData();
+	_mapData->SetMap(tiledMap);
+	gMapData = _mapData;		// グローバル変数にセット
+	if (!_mapData->Load(path))
+	{
+		// ロード失敗
+		delete _mapData;
+		_mapData = nullptr;
+		gMapData = nullptr;
+	}
+	
+
+	// チップアニメーションの定義
+	_mapData->RegisterExternalChipAnimation(
+		69,
+		"res/gimmick/signalnomal/mapchip_nomal.png", // .pngは自動補完も試行
+		59,  // allNum
+		59, 1, // xDiv, yDiv
+		64, 64, // width, height
+		2   // advanceFrames: 3フレームごとに次コマ
+	);
+
+	_mapData->RegisterExternalChipAnimation(
+		70,
+		"res/gimmick/signaldead/mapchip_ref_death.png", // .pngは自動補完も試行
+		59,  // allNum
+		59, 1, // xDiv, yDiv
+		64, 64, // width, height
+		2   // advanceFrames: 3フレームごとに次コマ
+	);
+
+	_mapData->RegisterExternalChipAnimation(
+		15,
+		"res/effect/floor/floor_effect.png", // .pngは自動補完も試行
+		59,  // allNum
+		59, 1, // xDiv, yDiv
+		64, 64, // width, height
+		2   // advanceFrames: 3フレームごとに次コマ
+	);
+
+	_needStageLoad = false;		// ステージ切り替え要求フラグ
+
+	_isPause = false;	//ゲームオーバーフラグ
+	_gameovercount = 0;	//ゲームオーバーカウント
+
+	// カメラのリミット設定
+	_cam._rcLimit.x = 0;
+	_cam._rcLimit.y = 0;
+	_cam._rcLimit.w = _mapData->GetWorldSizeW();
+	
+	// マップ高さが17なら高さ制限を1080に
+	if (tiledMap && tiledMap->height == 17)
+	{
+		_cam._rcLimit.h = 1080;
+	}
+	else 
+	{
+		_cam._rcLimit.h = _mapData->GetWorldSizeH();
+	}
+
+	// キャラデータをtiledMapのobjectから設定
+	if(tiledMap && tiledMap->objects.size() > 0)
+	{
+		for(auto& obj : tiledMap->objects)
+		{
+			if(obj.className == "player")
+			{
+				// リスポーンでないときのみ、マップ定義のプレイヤーを生成
+				if(respawnflag == 0)
+				{
+					AddChara(CHARA_TYPE_PLAYER1, obj.x, obj.y, obj.arrow); // プレイヤー
+				}
+			}
+			else if(obj.className == "enemy")
+			{
+				_enemy.AddEnemy(CHARA_TYPE_ENEMY_POINT_0, obj.x, obj.y, obj.arrow); // 敵1
+			}
+			else if(obj.className == "enemy2")
+			{
+				_enemy2.AddEnemy2(CHARA_TYPE_ENEMY2_POINT_1, obj.x, obj.y, obj.arrow); // 敵2
+			}
+			else if(obj.className == "gimmick1")
+			{
+				int idx = _gimmick.AddGimmick(GIMMICK_TYPE_POINT_1, obj.x, obj.y, obj.arrow);
+				_gimmick.SetPingPong(idx, obj.move_x, obj.move_y, obj.moveframes, obj.moveframes);
+			}
+			else if(obj.className == "gimmick2")
+			{
+				int idx = _gimmick.AddGimmick(GIMMICK_TYPE_POINT_2, obj.x, obj.y, obj.arrow);
+				// 変更: トリガー移動(着地で開始/規定フレームで停止/次回は逆走して初期位置へ)
+				_gimmick.SetTriggerMove(idx, obj.move_x, obj.move_y, obj.moveframes);
+			}
+		}
+	}
+
+	// リスポーン時のプレイヤー生成（マップ上のplayerは生成しない）
+	if(respawnflag != 0)
+	{
+		AddChara(CHARA_TYPE_PLAYER1, x, y, 1);
+	}
+
+	// 弾情報の初期化
+	lineInfo._isActive = false;					// ライン情報の初期化
+	lineInfo.startPos = VGet(0, 0, 0);			// 始点
+	lineInfo.endPos = VGet(0, 0, 0);			// 終点
+	lineInfo.dirVec = VGet(0, 0, 0);			// 進行方向（正規化ベクトル）
+	lineInfo._speed = 30.0f;					// 速度（1フレームの進み幅）
+	lineInfo._refcount = 0;						// 反射回数
+	lineInfo._noHitFrame = 3;					// 例: 3フレーム当たり判定を無効化
+	lineInfo._lastHitChipX = -1;				// 最後に当たったチップのX座標
+	lineInfo._lastHitChipY = -1;				// 最後に当たったチップのY座標
+	lineInfo.originalDirVec = VGet(0, 0, 0);	// 初期値をゼロベクトルに設定
+	lineInfo.bottan = false;					// ボタンが押されたかどうか
+	
+	// スティック情報の初期化
+	stickInfo._angleDeg = 0.0f;					// スティックの角度（度）
+	stickInfo._lastAngleRad = 0.0f;				// スティックの前回の角度（ラジアン）
+	stickInfo._wasActive = false;				// スティックが前回アクティブだったかどうか
+	stickInfo._x = 0.0f;						// スティックのX座標
+	stickInfo._y = 0.0f;						// スティックのY座標
+	stickInfo._endX = 0;						// スティックの終了座標X
+	stickInfo._endY = 0;						// スティックの終了座標Y
+
+	_stageChangeFrame = 0;	// ステージチェンジのフレーム数
+
+	_bosskill = false;		
+
+	_items.PlaceItemsFromMap();	// マップデータからアイテムを配置
+
+	// VigilanceCameraの初期化
+	_vigilanceCamera.SetMapData(_mapData);
+	_vigilanceCamera.SetSceneGameMain(this);
+	_vigilanceCamera.Initialize();
+
+	// 点滅パラメータの初期化
+	_blinkTimer = 0;
+	_blinkCycle = 90.0f;      // 1.5秒周期（60FPS × 1.5）
+	_minAlpha = 0.2f;         // 20%の透明度
+	_maxAlpha = 1.0f;         // 100%の透明度
+	_isBlinking = true;       // 点滅開始
+
+	// 点滅パラメータの設定
+	_vigilanceCamera.SetBlinkParameters(_blinkTimer, _blinkCycle, _minAlpha, _maxAlpha, _isBlinking);
+
+	// 敵視野の点滅パラメータを初期化
+	_enemyBlinkTimer = 0;
+	_enemyBlinkCycle = 90.0f;     // 1秒周期
+	_enemyMinAlpha = 0.3f;        // 最小透明度30%
+	_enemyMaxAlpha = 1.0f;        // 最大透明度80%
+	_enemyIsBlinking = true;      // 点滅を有効にする
+
+	_clearstep = 0;		// ゲームクリア処理ステップ
+	_clearstepcnt = 0;	// ゲームクリア処理ステップカウント
+
+	_deathCircleStarted = false; // 死亡円形フェード未開始
+	_stageCircleStarted = false; // ステージ遷移円形フェード未開始
+
+
+	// ゲーム開始時に黒から短くフェードインする
+	//ColorMask(0, 0, 0, 255); // 真っ黒で覆う
+	//ColorFadeIn(10);         // 約10フレームでフェードイン
+
+	//画面揺れ
+	_shakeFrame = 0;
+	_shakePower = 0.0f;
+	_shakeOffsetX = 0.0f;
+	_shakeOffsetY = 0.0f;
+
+	
+
+	if(GetColorMaskA() != 255) 
+	{
+		ColorMask(0, 0, 0, 0);
+
+		// プレイヤーの画面上座標を求めて開始
+		int sx = SCREEN_W / 2;
+		int sy = SCREEN_H / 2;
+		for(int i = 0; i < CHARA_MAX; i++) 
+		{
+			if(Chara[i].type == CHARA_TYPE_PLAYER1) 
+			{
+				// まだカメラはプレイヤーに追従させていないので _cam._pos は初期値想定
+				sx = (int)(Chara[i].x - _cam._pos.x) + SCREEN_W / 2;
+				sy = (int)(Chara[i].y - _cam._pos.y) + SCREEN_H / 2;
+				break;
+			}
+		}
+		StartCircleReveal(sx, sy, 60, 0.f);
+	}
+
+	INSTANT_DEATH = false;
+	_playerKill = false;
+	_playerkill = false;
+
+	
+}
+
+SceneGameMain::~SceneGameMain() 
+{
+	delete _mapData;
+
+	// 共有BGMの場合はdeleteしない
+	if (_music && _music != sSharedBGM) 
+	{
+		delete _music;
+	}
+
+	// 画像の削除
+	DeleteGraph(_cgBg);
+	if (_cgBg2 != -1) 
+	{
+		DeleteGraph(_cgBg2);
+	}
+
+	// キャラ画像の削除
+	for (int i = 0; i < _PT_CHARA_ALLNUM_; i++) 
+	{
+		if (_cgChara[i] != -1) 
+		{
+			DeleteGraph(_cgChara[i]);
+		}
+	}
+}
+
+void SceneGameMain::Input()
+{
+	// 何もしない
+}
+
+// キャラの追加
+int SceneGameMain::AddChara(int type, int x, int y, int arrow) 
+{
+	// 例: キャラの初期化
+	for (int i = 0; i < CHARA_MAX; i++)
+	{
+		Chara[i] = player();
+		Chara[i].x = x;
+		Chara[i].y = y;
+		Chara[i].arrow = arrow;
+		return i;
+	}
+}
+
+// キャラのモーションを変更
+void SceneGameMain::DeleteChara(int charaIndex) 
+{
+	Chara[charaIndex].type = CHARA_TYPE_NONE;
+}
+
+// キャラの地形/キャラ当たり判定を取り出す
+MYRECT SceneGameMain::GetHitRectFromChara(int charaIndex) 
+{
+	MYRECT rc = { 0, 0, 0, 0 };
+
+	if (Chara[charaIndex].type != CHARA_TYPE_NONE)
+	{
+		rc.w = Chara[charaIndex].hw;
+		rc.h = Chara[charaIndex].hh;
+		rc.x = Chara[charaIndex].x + Chara[charaIndex].hx;
+		rc.y = Chara[charaIndex].y + Chara[charaIndex].hy;
+	}
+	return rc;
+}
+
+// フレームIDと、hitrectIndexから、左右反転に応じた当たり判定RECTを得る
+// (cx,cy)は基点座標
+MYRECT SceneGameMain::GetHitRectFromFrame(int frameId, int hitrectIndex, int cx, int cy, int mirror_lr)
+{
+	MYRECT rc = { 0, 0, 0, 0 };
+
+	int type = tblFrame[frameId].hit[hitrectIndex].type;
+	if (type != CHARA_HITRECT_TYPE_NONE)
+	{
+		// 矩形の大きさ
+		int x, y, w, h;
+		w = tblFrame[frameId].hit[hitrectIndex].hw;
+		h = tblFrame[frameId].hit[hitrectIndex].hh;
+
+		// 左右反転するか？
+		if (mirror_lr == 0)
+		{
+			// しない
+			// 描画位置は、基点分ずらした場所
+			x = cx - tblFrame[frameId].cx;
+			y = cy - tblFrame[frameId].cy;
+			// (x,y)は描画する左上位置。矩形分ずらす
+			x = x + tblFrame[frameId].hit[hitrectIndex].hx;
+			y = y + tblFrame[frameId].hit[hitrectIndex].hy;
+		}
+		else 
+		{
+			// する
+			// 描画位置は、左右反転してから基点分ずらした場所
+			x = cx - (tblFrame[frameId].w - tblFrame[frameId].cx);
+			y = cy - tblFrame[frameId].cy;
+			// (x,y)は描画する左上位置。矩形分ずらす
+			x = x + (tblFrame[frameId].w - tblFrame[frameId].hit[hitrectIndex].hx) - w;
+			y = y + tblFrame[frameId].hit[hitrectIndex].hy;
+		}
+		rc.x = x;// 描画位置
+		rc.y = y;// 描画位置
+		rc.w = w;// 矩形の幅
+		rc.h = h;// 矩形の高さ
+	}
+	return rc;
+}
+
+
+// キャラが移動可能か、当たり判定
+// mx, my はキャラの移動方向
+// 当たり判定でヒットしたら1を、していなければ0を返す
+int SceneGameMain::CheckCharaMove(int charaIndex, int mx, int my)
+{
+	int hit = 0;
+	int i = charaIndex;		// [i] を自キャラとする
+
+	// マップチップとの当たり判定
+	MapData::HITSLIDE hitSlide;
+	MYRECT rc = GetHitRectFromChara(i);
+	hitSlide = _mapData->IsHitBox(rc.x, rc.y, rc.w, rc.h, mx, my);
+	if(hitSlide.hit != 0)
+	{
+		// 当たったので、位置を動かす
+		Chara[i].x += hitSlide.slide_x;
+		Chara[i].y += hitSlide.slide_y;
+		hit = 1;
+
+		// 当たったマップチップの種類を確認
+		// キャラクターの中心座標を計算
+		int centerX = Chara[i].x;
+		int centerY = Chara[i].y;
+
+		// モーションフレームから画像サイズを取得して中心座標を補正
+		int frameId = SearchFrame(tblMotion[Chara[i].motId].item[Chara[i].motcnt].frameId);
+		int playerW = tblFrame[frameId].w;
+		int playerH = tblFrame[frameId].h;
+		centerX = centerX - tblFrame[frameId].cx + playerW / 2;
+		centerY = centerY - tblFrame[frameId].cy + playerH / 2;
+	}
+
+	// ギミックとの当たり判定を行う
+	int gimmick;
+
+	// 自分がギミックと重なっているか？（重なっていたら押し出される）
+	for(gimmick = 0; gimmick < gimmick::MAX_GIMMICK; gimmick++)
+	{
+		// ギミックがアクティブで、かつギミックタイプがある
+		if(_gimmick.gimmickInfo[gimmick].active && _gimmick.gimmickInfo[gimmick].type != GIMMICK_TYPE_NONE)
+		{
+			// [i]と[gimmick]で当たり判定
+			MYRECT rc_i = GetHitRectFromChara(i);
+			MYRECT rc_gimmick = _gimmick.GetGimmickRect(gimmick);
+
+			// RECTの当たり判定
+			if(IsHitBox(rc_i.x, rc_i.y, rc_i.w, rc_i.h,
+				rc_gimmick.x, rc_gimmick.y, rc_gimmick.w, rc_gimmick.h) == 1
+				)
+			{
+				// ギミックの移動量を取得
+				int gimmick_mx = 0;
+				int gimmick_my = 0;
+
+				// ギミックが停止中でなければ移動量を取得
+				if(!_gimmick.gimmickInfo[gimmick].isPaused)
+				{
+					gimmick_mx = tblMotion[_gimmick.gimmickInfo[gimmick].motId].item[_gimmick.gimmickInfo[gimmick].motcnt].mx;
+					gimmick_my = tblMotion[_gimmick.gimmickInfo[gimmick].motId].item[_gimmick.gimmickInfo[gimmick].motcnt].my;
+				}
+
+				// プレイヤーがギミックの上に乗っているかどうかの判定を改善
+				// プレイヤーの足元がギミックの上面付近にあるかチェック
+				int playerBottom = rc_i.y + rc_i.h;
+				int gimmickTop = rc_gimmick.y;
+				int tolerance = 40; // 許容範囲（ピクセル単位）
+
+				bool isOnTop = false;
+				// プレイヤーの垂直移動方向に応じて着地判定を調整
+				if(my > 0) 
+				{
+					// 下向きの移動がある場合：より寛容な着地判定
+					isOnTop = (playerBottom >= gimmickTop - tolerance / 2 &&
+						playerBottom <= gimmickTop + tolerance);
+				}
+				else 
+				{
+					// 通常時：既存の判定
+					isOnTop = (playerBottom >= gimmickTop - tolerance &&
+						playerBottom <= gimmickTop + tolerance / 2);
+				}
+
+				// 高速落下時の特別処理を追加
+				bool isHighSpeedFalling = (my > 15); // 重力による高速落下を検出
+				if(isHighSpeedFalling && playerBottom >= gimmickTop - 10 && playerBottom <= gimmickTop + 30) 
+				{
+					isOnTop = true; // 高速落下時はより確実に着地させる
+				}
+
+				if(isOnTop  && my > 0)
+				{
+					// ギミックと一緒に移動する前に、壁との衝突をチェック
+					bool canMoveWithGimmick = true;
+
+					// ギミックの移動先でマップチップとの衝突をチェック
+					if(gimmick_mx != 0 || gimmick_my != 0)
+					{
+						// 現在の位置からギミックの移動量分移動した場合の当たり判定をチェック
+						MYRECT testRect = rc_i;
+						testRect.x += gimmick_mx;
+						testRect.y += gimmick_my;
+
+						MapData::HITSLIDE gimmickHitSlide = _mapData->IsHitBox(
+							testRect.x, testRect.y, testRect.w, testRect.h, 0, 0);
+
+						// 壁に当たる場合はギミックと一緒に移動しない
+						if(gimmickHitSlide.hit != 0)
+						{
+							canMoveWithGimmick = false;
+						}
+					}
+
+					if(canMoveWithGimmick)
+					{
+						// ギミックの上に乗っていて、壁に当たらない場合のみギミックと一緒に移動
+						Chara[i].x += gimmick_mx;
+						Chara[i].y += gimmick_my;
+					}
+
+					// ギミックの上面に位置を調整
+					Chara[i].y = rc_gimmick.y - (Chara[i].hh + Chara[i].hy);
+					Chara[i].stand = 1;
+					hit = 1;
+				}
+				else if(isOnTop && Chara[i].stand == 1 && mx == 0 && my == 0)
+				{
+					// 移動床と一緒に移動
+					if(gimmick_mx != 0 || gimmick_my != 0)
+					{
+						// 壁衝突チェック
+						MYRECT testRect = rc_i;
+						testRect.x += gimmick_mx;
+						testRect.y += gimmick_my;
+
+						MapData::HITSLIDE gimmickHitSlide = _mapData->IsHitBox(
+							testRect.x, testRect.y, testRect.w, testRect.h, 0, 0);
+
+						if(gimmickHitSlide.hit == 0)
+						{
+							Chara[i].x += gimmick_mx;
+							Chara[i].y += gimmick_my;
+						}
+					}
+					// 位置を移動床の上面に維持
+					Chara[i].y = rc_gimmick.y - (Chara[i].hh + Chara[i].hy);
+					Chara[i].stand = 1;
+					hit = 1;
+				}
+				else
+				{
+					// プレイヤーが静止状態で、ギミックが移動している場合の特別処理
+					if(mx == 0 && my == 0 && (gimmick_mx != 0 || gimmick_my != 0))
+					{
+						// ギミックの移動方向に基づいて押し出し方向を決定
+						if(abs(gimmick_mx) > abs(gimmick_my))
+						{
+							// ギミックが主に横方向に移動している場合
+							if(gimmick_mx > 0)
+							{
+								// ギミックが右に移動している場合、プレイヤーを右に押し出す
+								Chara[i].x = rc_gimmick.x + rc_gimmick.w - Chara[i].hx;
+							}
+							else
+							{
+								// ギミックが左に移動している場合、プレイヤーを左に押し出す
+								Chara[i].x = rc_gimmick.x - (Chara[i].hw + Chara[i].hx);
+							}
+						}
+						else
+						{
+							// ギミックが主に縦方向に移動している場合
+							if(gimmick_my > 0)
+							{
+								// ギミックが下に移動している場合、プレイヤーを下に押し出す
+								Chara[i].y = rc_gimmick.y + rc_gimmick.h - Chara[i].hy;
+							}
+							else
+							{
+								// ギミックが上に移動している場合、プレイヤーを上に押し出す
+								Chara[i].y = rc_gimmick.y - (Chara[i].hh + Chara[i].hy);
+							}
+						}
+					}
+					else
+					{
+						// 横からの衝突処理を改善
+						// 重なり量を計算して、最も小さい方向に押し出す
+						int overlapLeft = (rc_i.x + rc_i.w) - rc_gimmick.x;     // 左からの重なり
+						int overlapRight = (rc_gimmick.x + rc_gimmick.w) - rc_i.x; // 右からの重なり
+						int overlapTop = (rc_i.y + rc_i.h) - rc_gimmick.y;      // 上からの重なり
+						int overlapBottom = (rc_gimmick.y + rc_gimmick.h) - rc_i.y; // 下からの重なり
+
+						// 最小の重なり量を見つける
+						int minOverlap = min(min(overlapLeft, overlapRight), min(overlapTop, overlapBottom));
+						// 従来の押し出し処理（最小重なり量に基づく）
+						if(minOverlap == overlapLeft && mx <= 0)
+						{
+							// 左に位置調整
+							Chara[i].x = rc_gimmick.x - (Chara[i].hw + Chara[i].hx);
+						}
+						else if(minOverlap == overlapRight && mx >= 0)
+						{
+							// 右に位置調整
+							Chara[i].x = rc_gimmick.x + rc_gimmick.w - Chara[i].hx;
+						}
+						else if(minOverlap == overlapTop && my <= 0)
+						{
+							// 上に位置調整
+							Chara[i].y = rc_gimmick.y - (Chara[i].hh + Chara[i].hy);
+						}
+						else if(minOverlap == overlapBottom && my >= 0)
+						{
+							// 下に位置調整
+							Chara[i].y = rc_gimmick.y + rc_gimmick.h - Chara[i].hy;
+						}
+					}
+					//横からの衝突や単純な押し出しの場合はhitを返さない
+					// これにより、プレイヤーの左右移動で移動床に触れても重力がリセットされない
+					if(!(isOnTop && my > 0))
+					{
+						continue; // hitフラグを設定せずに次のギミックへ
+					}
+				}
+				hit = 1;
+			}
+		}
+	}
+	return hit;
+}
+
+// tblFrame[] の配列番号を、frameIdで調べる
+int SceneGameMain::SearchFrame(int frameId) 
+{
+	int n = 0;
+	while (tblFrame[n].frameId != -1) 
+	{
+		if (tblFrame[n].frameId == frameId)
+		{
+			// 見つかった。[n]が配列番号
+			return n;
+		}
+		n++;
+	}
+	// 見つからなかった（本来来てはいけない）
+	return -1;
+}
+
+// キャラのモーション変更指示
+void SceneGameMain::CharaChangeMotion(int charaIndex, int motion) 
+{
+	if (Chara[charaIndex].motId != motion)
+	{
+		Chara[charaIndex].motId = motion;
+		Chara[charaIndex].motcnt = 0;
+		Chara[charaIndex].animcnt = 0;
+	}
+}
+
+// キャラの着地判定
+void SceneGameMain::CheckCharaStand()
+{
+	int i;
+	for (i = 0; i < CHARA_MAX; i++)
+	{
+		if (Chara[i].type == CHARA_TYPE_PLAYER1)
+		{
+			// 重力処理
+			if (Chara[i].useGravity != 0)
+			{
+				Chara[i].gravity += 1;			// キャラの、重力による加速値を大きくする
+				Chara[i].y += Chara[i].gravity;	// 重力による加速値の分だけ移動する
+			}
+			Chara[i].stand = 0;					// 床に当たってないことを前提に、床フラグリセット
+
+			// 上下の当たり判定
+			if (CheckCharaMove(i, 0, Chara[i].gravity) != 0)
+			{
+				// 当たった。当たったのは床か？（重力値はプラスだったか？）
+				if (Chara[i].gravity > 0)
+				{
+					Chara[i].stand = 1;			// 床に当たったのでフラグセット
+				}
+				Chara[i].gravity = 0;			// 重力による加速値をリセット
+			}
+			else
+			{
+				// マップチップとの当たり判定がなかった場合、ギミックとの当たり判定をチェック
+				bool gimmickStand = false;
+				int standingGimmickIndex = -1;  // どのギミックに乗っているかを記録
+			}
+		}
+	}
+}
+
+// キャラのリスポーン判定
+void SceneGameMain::CheckCharaRespawn()
+{
+	int i;// [i]はキャラのインデックス
+	for (i = 0; i < CHARA_MAX; i++)
+	{
+		if (Chara[i].type != CHARA_TYPE_NONE)
+		{
+			// マップデータの外に実体が出たか？
+			MYRECT rc = GetHitRectFromChara(i);
+			if (IsHitBox(
+				rc.x, rc.y, rc.w, rc.h,										// キャラの実体RECT
+				0, 0, _mapData->GetWorldSizeW(), _mapData->GetWorldSizeH()	// worldのRECT
+			) == 0
+				)
+			{	// 当たらなかった（worldの外に出た）
+
+				switch (Chara[i].type)
+				{
+				case CHARA_TYPE_PLAYER1:
+				{	// プレイヤー
+					// 穴に落ちたか？
+					if (rc.y + rc.h > _mapData->GetWorldSizeH())
+					{
+						Chara[i].x = _lastStickModeX;// リスポーン位置に移動
+						Chara[i].y = _lastStickModeY;// リスポーン位置に移動
+					}
+					break;
+				}
+				}
+			}
+			if(Chara[i].y <= 0)
+			{
+				Chara[i].x = _lastStickModeX;// リスポーン位置に移動
+				Chara[i].y = _lastStickModeY;// リスポーン位置に移動
+			}
+		}
+	}
+}
+
+// キャラとアイテムの当たり判定
+void SceneGameMain::CheckCharaItemHit(int stageNo)
+{
+	//アイテムの数を取得
+	int itemCount = _items.GetItemCount();
+	for (int i = 0; i < itemCount; ++i)
+	{
+		MYRECT itemRect = _items.GetItemRect(i);
+
+		// キャラクター全員と判定
+		for (int c = 0; c < CHARA_MAX; ++c)
+		{
+			if (Chara[c].type == CHARA_TYPE_NONE) continue;
+
+			MYRECT charaRect = GetHitRectFromChara(c);
+
+			// 当たり判定
+			if (IsHitBox(itemRect.x, itemRect.y, itemRect.w, itemRect.h,
+				charaRect.x, charaRect.y, charaRect.w, charaRect.h) == 1)
+			{
+				switch (_items.item[i].type)
+				{
+				case CHARA_TYPE_ITEM_POINT_0://リスポーン更新地点
+				{
+					if(Chara[c].hp > 0)
+					{
+						// チップ番号50～55を44～49に置き換え（当たったアイテムの周囲のみ）
+						int tileSize = _mapData->GetTileSize();
+						int centerX = _items.item[i].x / tileSize;
+						int centerY = _items.item[i].y / tileSize;
+						int radius = 2; //半径2タイル分だけ置き換え
+
+						for(int y = centerY - radius; y <= centerY + radius; ++y)
+						{
+							for(int x = centerX - radius; x <= centerX + radius; ++x)
+							{
+								// マップ範囲外はスキップ
+								if(x < 0 || y < 0 || x >= _mapData->GetWorldSizeW() / tileSize || y >= _mapData->GetWorldSizeH() / tileSize)
+									continue;
+
+								int chipNo = _mapData->CheckHitMapChip(x, y);// チップ番号を取得
+								if(chipNo >= 50 && chipNo <= 55)
+								{
+									_music->PlaySE(SE_RESPWAN);
+									int newChipNo = 44 + (chipNo - 50);		 // 44～49に置き換え
+									_mapData->SetMapChip(x, y, newChipNo);	 // チップを置き換え
+								}
+							}
+						}
+						_respawn_x = Chara[c].x;	// リスポーン座標を更新
+						_respawn_y = Chara[c].y;	// リスポーン座標を更新
+						_respawn_flag = 1;			// リスポーン座標更新フラグをセット
+						_vigilanceCamera._globalVigilance = 0;	// 全体の警戒度をリセット
+						break;
+					}
+				}
+				case CHARA_TYPE_ITEM_POINT_1://とげ
+				case CHARA_TYPE_ITEM_POINT_12:
+				{
+					INSTANT_DEATH = true;
+					Chara[c].hp = 0;			// 体力を0にする
+					_isPause = true;			// ポーズ状態にする
+					_Pausecnt = 0;				// ポーズカウントをリセット
+					break;
+				}
+				case CHARA_TYPE_ITEM_POINT_3://扉
+				{
+					if(Chara[c].hp>0)
+					{
+						// チップ番号56～67を22～33に置き換え
+						int tileSize = _mapData->GetTileSize();
+						int mapWidth = _mapData->GetWorldSizeW() / tileSize;
+						int mapHeight = _mapData->GetWorldSizeH() / tileSize;
+
+						for(int y = 0; y < mapHeight; ++y)
+						{
+							for(int x = 0; x < mapWidth; ++x)
+							{
+								int chipNo = _mapData->CheckHitMapChip(x, y);
+								if(chipNo >= 56 && chipNo <= 67)
+								{
+									_music->PlaySE(SE_DOOR);
+									int newChipNo = 22 + (chipNo - 56);		// 22～33に置き換え
+									_mapData->SetMapChip(x, y, newChipNo);	// チップを置き換え
+
+									if(stageNo == 9)
+									{
+										_gameclear_flag = 1;	// ゲームクリアフラグをセット
+									}
+									Chara[c].motId = (Chara[c].arrow < 0) ? MOTION_L_STAND : MOTION_R_STAND;
+									Chara[c].standTimer = 1000;
+									_needStageLoad = true;		// ステージロードが必要フラグをセット
+								}
+							}
+						}
+						break;
+					}
+				}
+				}
+			}
+		}
+	}
+}
+
+// キャラと敵の当たり判定
+void SceneGameMain::CheckCharaEnemyHit()
+{
+	//敵1の当たり判定 
+	int enemyCount = _enemy.GetEnemyCount();
+	for(int e = 0; e < enemyCount; ++e)
+	{
+		MYRECT enemyRect = _enemy.GetEnemyRect(e);
+
+		// キャラクター全員と判定
+		for(int c = 0; c < CHARA_MAX; ++c)
+		{
+			if(Chara[c].type == CHARA_TYPE_NONE) continue;
+
+			MYRECT charaRect = GetHitRectFromChara(c);
+
+			// 当たり判定
+			if(IsHitBox(enemyRect.x, enemyRect.y, enemyRect.w, enemyRect.h,
+				charaRect.x, charaRect.y, charaRect.w, charaRect.h) == 1)
+			{
+				switch(_enemy.enemies[e].type)
+				{
+				case CHARA_TYPE_ENEMY_POINT_0:
+				{
+					// 例: プレイヤーが敵に当たったらダメージ
+					if(Chara[c].type == CHARA_TYPE_PLAYER1)
+					{
+						_playerkill = true;
+						_isPause = true;       // ポーズ状態にする
+						_Pausecnt = 0;         // ポーズカウントをリセット
+					}
+				}
+				}
+				break;
+			}
+		}
+	}
+
+	//敵2の当たり判定
+	int enemy2Count = _enemy2.GetEnemy2Count();	// 敵2の数を取得
+	for(int e = 0; e < enemy2Count; ++e)
+	{
+		MYRECT enemy2Rect = _enemy2.GetEnemy2Rect(e);// 敵2の当たり判定矩形を取得
+
+		for(int c = 0; c < CHARA_MAX; ++c)
+		{
+			if(Chara[c].type == CHARA_TYPE_NONE) continue;
+
+			MYRECT charaRect = GetHitRectFromChara(c);
+
+			if(IsHitBox(enemy2Rect.x, enemy2Rect.y, enemy2Rect.w, enemy2Rect.h,
+				charaRect.x, charaRect.y, charaRect.w, charaRect.h) == 1)
+			{
+				switch(_enemy2.enemies2[e].type)
+				{
+				case CHARA_TYPE_ENEMY2_POINT_1:
+					if(Chara[c].type == CHARA_TYPE_PLAYER1)
+					{
+						_playerkill = true;
+						_isPause = true; // ポーズ状態にする
+						_Pausecnt = 0;	 // ポーズカウントをリセット
+					}
+					break;
+				}
+				break;
+			}
+		}
+	}
+}
+
+// キャラのモーション計算
+void SceneGameMain::CheckCharaMotion()
+{
+	int i;
+	for (i = 0; i < CHARA_MAX; i++) 
+	{
+		if (Chara[i].type != CHARA_TYPE_NONE)
+		{
+			int motChg = -1;// モーションを変更する場合、ここに指定する
+			// モーションは変更されないか？
+			if (motChg == -1 || motChg == Chara[i].motId) 
+			{
+				// モーション分移動
+				// mx,myに移動値を得る
+				int mx, my;
+				mx = tblMotion[Chara[i].motId].item[Chara[i].motcnt].mx;
+				my = tblMotion[Chara[i].motId].item[Chara[i].motcnt].my;
+
+				// 移動してみる
+				Chara[i].x += mx;
+				Chara[i].y += my;
+
+				// 移動可能か？当たり判定。移動不可なら中で位置調整
+				CheckCharaMove(i, mx, my);
+
+				// 今のモーションのままなので、カウンタを進める
+				Chara[i].animcnt++;
+
+				// モーションの今のフレームは終了したか？
+				if (tblMotion[Chara[i].motId].item[Chara[i].motcnt].frameCnt <= Chara[i].animcnt) 
+				{
+					// 次のフレームへ
+					Chara[i].motcnt++;		// モーションの次のフレームへ進める
+					Chara[i].animcnt = 0;	// アニメーションカウンタをリセット
+
+					// 次のフレームはコマンドか？
+					// コマンドが複数連続で処理できるように、ループをさせておく
+					int loop = 1;			// コマンドがある限りループする
+					while (loop == 1) 
+					{
+						// コマンド分岐
+						switch (tblMotion[Chara[i].motId].item[Chara[i].motcnt].frameId) 
+						{
+						case CHARA_MOTION_CMD_LOOP:
+						{	// モーションをループする(frameCntにモーションindex指定)
+							int motionIndex = tblMotion[Chara[i].motId].item[Chara[i].motcnt].frameCnt;		// モーションの先頭に戻す
+							Chara[i].motcnt = motionIndex;													// モーションの先頭に戻す
+							break;
+						}
+						case CHARA_MOTION_CMD_MOTION:
+						{	// 別のモーションへ(frameCntはモーションID)
+							int motionId = tblMotion[Chara[i].motId].item[Chara[i].motcnt].frameCnt;		// モーションID
+							CharaChangeMotion(i, motionId);													// モーションを変更
+							loop = 0;	// ループ終了
+							break;
+						}
+						case CHARA_MOTION_CMD_PLAYSE:
+						{	// 効果音再生(frameCntにSE_xxxx)
+							int seId = tblMotion[Chara[i].motId].item[Chara[i].motcnt].frameCnt;			// SE_xxxxの番号
+							//PlaySoundMem(_se[seId], DX_PLAYTYPE_BACK, TRUE);								// 効果音再生
+							Chara[i].motcnt++;																// コマンドを処理したので、motcntを進める
+							break;
+						}
+						/*
+						case CHARA_MOTION_CMD_xxx:
+						{
+						// コマンドを追加する場合は、コマンドを処理したらmotcnt++する
+							Chara[i].motcnt++;
+							break;
+						}
+						*/
+						default:
+						{	// コマンドじゃなかったのでループ終了
+							loop = 0;
+						}
+						}
+					}
+				}
+			}
+			// モーションは変更されるか？
+			if (motChg != -1 && motChg != Chara[i].motId) 
+			{
+				// 今と別のモーションに変更
+				CharaChangeMotion(i, motChg);
+			}
+		}
+	}
+}
+
+// キャラの反射計算
+void SceneGameMain::CheckCharaRefrect() 
+{
+	// プレイヤー座標取得（例: 1Pの座標を使う）
+	int playerX = 0;
+	int playerY = 0;
+	int playerW = 0;
+	int playerH = 0;
+	for (int i = 0; i < CHARA_MAX; i++)
+	{
+		if (Chara[i].type == CHARA_TYPE_PLAYER1)
+		{
+			playerX = Chara[i].x;																	// プレイヤーのX座標
+			playerY = Chara[i].y;																	// プレイヤーのY座標
+			// モーションフレームから画像サイズを取得
+			int frameId = SearchFrame(tblMotion[Chara[i].motId].item[Chara[i].motcnt].frameId);		// モーションのフレームIDを取得
+			playerW = tblFrame[frameId].w;															// プレイヤー画像の幅
+			playerH = tblFrame[frameId].h;															// プレイヤー画像の高さ
+			// プレイヤー画像の中心座標を計算
+			playerX = playerX - tblFrame[frameId].cx + playerW / 2;									// プレイヤーのX座標を中心に調整
+			playerY = playerY - tblFrame[frameId].cy + playerH / 2;									// プレイヤーのY座標を中心に調整
+			break;
+		}
+	}
+
+	lineInfo.bulletHitActive = false;			// 弾の当たり判定がアクティブかどうか
+
+	float x = gPad._m[0]._dirX;					// スティックのX成分
+	float y = gPad._m[0]._dirY;					// スティックのY成分
+
+	float threshold = 10.0f;					// スティックの倒れ具合の閾値
+	float stickLen = sqrt(x * x + y * y);		// スティックの長さ
+	float maxThreshold = 100.0f;				// スティックが最大まで倒されているとみなす閾値
+	bool stickActive = (stickLen > threshold);	// スティックが倒されているかどうか
+
+	stickInfo._x = x;							// スティックのX座標
+	stickInfo._y = y;							// スティックのY座標
+
+	// プレイヤー1のインデックスを取得
+	int playerIndex = -1;
+	for (int j = 0; j < CHARA_MAX; j++) 
+	{
+		if (Chara[j].type == CHARA_TYPE_PLAYER1) 
+		{
+			playerIndex = j;// プレイヤー1のインデックスを保存
+			break;
+		}
+	}
+
+	// プレイヤー1が存在し、controlmode==1のときのみ処理
+	if (playerIndex != -1 && Chara[playerIndex].controlmode == 1&&!_cam._CameraMove)
+	{
+		// スティックが最大まで倒されている場合のみ角度を記録・更新
+		if(stickLen >= maxThreshold)
+		{
+			stickInfo._lastAngleRad = atan2f(y, x);	// スティックの角度をラジアンで取得
+			stickInfo._lastVec = VGet(x, y, 0.0f);	// スティックのベクトルを保存
+			stickInfo._angleDeg = stickInfo._lastAngleRad * 180.0f / 3.14159f;
+		}
+		// スティックが閾値を超えているが最大まで倒されていない場合は角度を維持
+		else if(stickActive)
+		{
+			// 角度は更新せず、現在の角度を維持
+			stickInfo._angleDeg = stickInfo._lastAngleRad * 180.0f / 3.14159f;
+		}
+		// スティックが倒されていない場合で、以前も倒されていなかった場合
+		else if(!stickInfo._wasActive && !stickActive)
+		{
+			// 初期状態では角度を0に設定
+			if(stickInfo._angleDeg == 0.0f && stickInfo._lastAngleRad == 0.0f)
+			{
+				stickInfo._angleDeg = 0.0f;
+				stickInfo._lastAngleRad = 0.0f;
+			}
+			// それ以外は保持された角度を維持
+		}
+
+		//スティックが倒されていて、かつRTボタンが押された瞬間
+		if (stickActive && (gPad._trg & PAD_INPUT_21) && !lineInfo._isActive)
+		{
+			VECTOR playerPos = VGet((float)playerX, (float)playerY, 0.0f);	//   プレイヤーの位置をベクトルで取得
+			VECTOR dirVec = VNorm(VScale(stickInfo._lastVec, 1.0f));		//	 スティックの逆方向ベクトルを正規化
+			lineInfo.startPos = playerPos;									//	 スタート位置をプレイヤーの位置に設定
+			lineInfo.dirVec = dirVec;										//	 スティックの方向を線の方向に設定
+			lineInfo.originalDirVec = dirVec;								//	 方向ベクトルを設定
+			lineInfo._isActive = true;										//	 線をアクティブにする
+			lineInfo._refcount = 0;											//	 反射回数をリセット
+			lineInfo._noHitFrame = 3;										//	 発射直後の無敵フレームを設定
+			_music->StopAllVoiceSE();
+			_music->PlaySE(SE_ATTACK_VOICE);
+			gGameRecorder.AddShot();
+		}
+		// スティックが離されていてもRTボタンが押された場合（保持された角度を使用）
+		else if(!stickActive && (gPad._trg & PAD_INPUT_21) && !lineInfo._isActive && stickInfo._lastAngleRad != 0.0f)
+		{
+			VECTOR playerPos = VGet((float)playerX, (float)playerY, 0.0f);
+			// 保持された角度から方向ベクトルを計算
+			VECTOR dirVec = VNorm(VGet(cosf(stickInfo._lastAngleRad), sinf(stickInfo._lastAngleRad), 0.0f));
+			lineInfo.startPos = playerPos;
+			lineInfo.dirVec = dirVec;
+			lineInfo.originalDirVec = dirVec;
+			lineInfo._isActive = true;
+			lineInfo._refcount = 0;
+			lineInfo._noHitFrame = 3;
+			_music->StopAllVoiceSE();
+			_music->PlaySE(SE_ATTACK_VOICE);
+			gGameRecorder.AddShot();
+		}
+
+		// 線を伸ばす
+		if (lineInfo._isActive)
+		{
+			int steps = 8;// より細かいステップで移動
+			float stepSpeed = lineInfo._speed / steps;// 線の速度をステップ数で割って1ステップあたりの速度を計算
+			_effect.AddEffect(EFFECT_TYPE_POINT_2, (int)lineInfo.startPos.x, (int)lineInfo.startPos.y); // 線の先端にエフェクトを追加
+
+			stickInfo._angleDeg = 0.0f;
+			stickInfo._lastAngleRad = 0.0f;
+
+			for (int s = 0; s < steps; ++s)
+			{
+				//前の位置を保存
+				VECTOR prevPos = lineInfo.startPos;									//	 前のスタート位置を保存
+				//VECTOR prevEnd = lineInfo.endPos;									//	 前の終点位置を保存
+				VECTOR moveVec = VScale(lineInfo.dirVec, stepSpeed);				//	 方向ベクトルを速度でスケーリング
+				VECTOR nextPos = VAdd(lineInfo.startPos, moveVec);					//	 スタート位置を更新
+
+				// 無敵フレームのカウントダウン
+				if (lineInfo._noHitFrame > 0)
+				{
+					lineInfo._noHitFrame--;		// 無敵フレームを減らす
+					lineInfo.startPos = nextPos;// 次の位置に更新
+					continue;
+				}
+
+				// 衝突判定用の円の設定
+				float circleRadius = 10.0f;				// 衝突判定用の円の半径
+				int tileSize = _mapData->GetTileSize();	// マップチップのサイズ
+
+				// 周辺のタイルをチェック
+				int leftTile  =	(int)((nextPos.x - circleRadius) / tileSize);	// 左側のタイル
+				int rightTile = (int)((nextPos.x + circleRadius) / tileSize);	// 右側のタイル
+				int topTile	  =	(int)((nextPos.y - circleRadius) / tileSize);	// 上側のタイル
+				int bottomTile=	(int)((nextPos.y + circleRadius) / tileSize);	// 下側のタイル
+
+				// 範囲制限
+				leftTile  = max(0, leftTile);											// 左端のタイルを0に制限
+				rightTile = min(rightTile, _mapData->GetWorldSizeW() / tileSize - 1);	// 右端のタイルを制限
+				topTile   = max(0, topTile);											// 上端のタイルを0に制限
+				bottomTile= min(bottomTile, _mapData->GetWorldSizeH() / tileSize - 1);	// 下端のタイルを制限
+
+				bool hit = false;						// 衝突が検出されたかどうか
+				VECTOR hitNormal = VGet(0, 0, 0);		// 衝突時の法線ベクトル
+				int hitChipX = -1, hitChipY = -1;		// 衝突したチップの座標
+				lineInfo.hitChipType = 0;				// 衝突したチップの種類
+
+				// タイル検索
+				for (int ty = topTile; ty <= bottomTile ; ty++)
+				{
+					for (int tx = leftTile; tx <= rightTile ; tx++)
+					{
+						int chipType = _mapData->CheckHitMapChip(tx, ty);	// チップ番号を取得
+						if (chipType != 0)									// 空白でないチップを見つけた
+						{
+							float tileX = tx * tileSize;// タイルの左上X座標
+							float tileY = ty * tileSize;// タイルの左上Y座標
+
+							// 円と矩形の当たり判定
+							if (IsHitRectCircle((int)nextPos.x, (int)nextPos.y, (int)circleRadius,
+								tileX, tileY, tileSize, tileSize))
+							{
+								hit = true;							// 衝突を検出
+								hitChipX = tx;						// 衝突したチップのX座標
+								hitChipY = ty;						// 衝突したチップのY座標
+								lineInfo.hitChipType = chipType;	// 衝突したチップの種類を保存
+								lineInfo.bulletHitPos = nextPos;	// 衝突位置の記録
+						
+								// 進入方向に基づいて法線を決定
+								// 最も近い辺を見つける
+								float distLeft = nextPos.x - tileX;										// 左辺からの距離
+								float distRight = tileX + tileSize - nextPos.x;							// 右辺からの距離
+								float distTop = nextPos.y - tileY;										// 上辺からの距離
+								float distBottom = tileY + tileSize - nextPos.y;						// 下辺からの距離
+								float minDist = min(min(distLeft, distRight), min(distTop, distBottom));// 最小距離
+
+								// 進入方向と最小距離に基づいて法線を決定
+								if (minDist == distLeft && lineInfo.dirVec.x > 0)
+									hitNormal = VGet(-1, 0, 0);							// 左側からの衝突
+								else if (minDist == distRight && lineInfo.dirVec.x < 0)
+									hitNormal = VGet(1, 0, 0);							// 右側からの衝突
+								else if (minDist == distTop && lineInfo.dirVec.y > 0)
+									hitNormal = VGet(0, -1, 0);							// 上側からの衝突
+								else if (minDist == distBottom && lineInfo.dirVec.y < 0)
+									hitNormal = VGet(0, 1, 0);							// 下側からの衝突
+								else 
+								{
+									//// 角からの衝突の場合、進行方向の反対向きを法線とする
+									hitNormal = VScale(lineInfo.dirVec, -1.0f);		// 進行方向の反対
+									hitNormal = VNorm(hitNormal);					// 法線を正規化
+									//VECTOR dir = lineInfo.dirVec;// 進行方向
+									//hitNormal = VNorm(VScale(dir, -1.0f));// 進行方向の逆ベクトルを法線とする（簡易的に処理
+								}
+							}
+						}
+					}
+				}
+
+				_enemy.CheckBulletEnemyHit();		// 弾とEnemyの当たり判定
+				_enemy2.CheckBulletEnemy2Hit();		// 弾とEnemy2の当たり判定
+				_items.CheckBulletItemHit();		// 弾とItemの当たり判定
+				_gimmick.CheckBulletGimmickHit();	// 弾とGimmickの当たり判定
+
+				bool gimmickReflected = false;		// ギミック反射判定フラグを初期化
+
+				// ギミックでの反射があった場合、マップチップ処理をスキップ
+				if(gSceneGameMain->lineInfo._refcount > 0 && gSceneGameMain->lineInfo._lastHitChipX == -1) 
+				{
+					gimmickReflected = true;		// ギミック反射が発生
+				}
+
+				// 衝突判定が終わったら、hitがtrueなら反射処理を行う
+				if(hit && !gimmickReflected)
+				{
+					// 反射位置のデバッグ描画
+					lineInfo.reflectDrawPos = lineInfo.bulletHitPos;// 衝突位置
+					lineInfo.reflectDrawFrame = 8;					// 8フレーム表示
+
+					// ここでcollisionTypeを取得
+					int collisionType = _mapData->GetCollisionType(lineInfo.hitChipType);
+
+					// collisionTypeが4ならすり抜け（何もせず弾を進める）
+					if(collisionType == 4 || collisionType == -1)
+					{
+						lineInfo.startPos = nextPos;	// 位置を更新して次のステップへ
+						continue;						// forループの次のステップへ
+					}
+
+					int mapWidth;		// マップの幅（チップ数）
+					int mapHeight;		// マップの高さ（チップ数）
+					float dot = 0.0f;	// 入射ベクトルと法線の内積
+					VECTOR reflect = VGet(0.0f, 0.0f, 0.0f);	// 反射ベクトル
+					int worldX = 0;		// マップの幅（ピクセル数）
+					int worldY = 0;		// マップの高さ（ピクセル数）
+
+					// 衝突したチップ番号に応じた処理
+					if(!_bosskill)
+					{
+						switch(lineInfo.hitChipType)
+						{
+						case 68://信号状態即死壁
+							if(playerIndex >= 0)
+							{
+								//反射ベクトルの計算: R = I - 2(N・I)N
+								dot = VDot(lineInfo.dirVec, hitNormal);							// 入射ベクトルと法線の内積
+								reflect = VSub(lineInfo.dirVec, VScale(hitNormal, 2.0f * dot));	// 反射ベクトルの計算
+								lineInfo.dirVec = VNorm(reflect);										// 反射ベクトルを正規化
+								lineInfo._refcount = 3;													// 反射回数をカウント
+								lineInfo.reflectDrawDir = lineInfo.dirVec;								// 反射方向を保存
+								//多段ヒット防止
+								lineInfo._noHitFrame = 5;				// 次の5フレームは無敵
+								lineInfo._lastHitChipX = hitChipX;		// 衝突したチップのX座標を保存
+								lineInfo._lastHitChipY = hitChipY;		// 衝突したチップのY座標を保存
+								Chara[playerIndex].hp = 0;				// プレイヤーのライフを0に設定
+								_isPause = true;						// ポーズ状態にする
+								_Pausecnt = 0;							// ポーズカウントをリセット
+								_effect.AddEffect(EFFECT_TYPE_POINT_1, lineInfo.bulletHitPos.x, lineInfo.bulletHitPos.y); // 弾ヒットエフェクトを追加
+								_music->StopAllReflectSE();
+								_music->PlaySE(SE_SIGNAL_DEATH);
+								break;
+							}
+						case 69://反射しない壁
+						{
+							//反射ベクトルの計算: R = I - 2(N・I)N
+							dot = VDot(lineInfo.dirVec, hitNormal);							// 入射ベクトルと法線の内積
+							reflect = VSub(lineInfo.dirVec, VScale(hitNormal, 2.0f * dot));	// 反射ベクトルの計算
+							lineInfo.dirVec = VNorm(reflect);										// 反射ベクトルを正規化
+							lineInfo._refcount = 3;													// 反射回数をカウント
+							lineInfo.reflectDrawDir = lineInfo.dirVec;								// 反射方向を保存
+							//多段ヒット防止
+							lineInfo._noHitFrame = 5;				// 次の5フレームは無敵
+							lineInfo._lastHitChipX = hitChipX;		// 衝突したチップのX座標を保存
+							lineInfo._lastHitChipY = hitChipY;		// 衝突したチップのY座標を保存
+							_effect.AddEffect(EFFECT_TYPE_POINT_1, lineInfo.bulletHitPos.x, lineInfo.bulletHitPos.y); // 弾ヒットエフェクトを追加
+							_music->StopAllReflectSE();
+							_music->PlaySE(SE_SIGNAL_NORMAL);
+							break;
+						}
+						case 70://両状態即死壁
+							if(playerIndex >= 0)
+							{
+								//反射ベクトルの計算: R = I - 2(N・I)N
+								dot = VDot(lineInfo.dirVec, hitNormal);							// 入射ベクトルと法線の内積
+								reflect = VSub(lineInfo.dirVec, VScale(hitNormal, 2.0f * dot));	// 反射ベクトルの計算
+								lineInfo.dirVec = VNorm(reflect);										// 反射ベクトルを正規化
+								lineInfo._refcount = 3;													// 反射回数をカウント
+								lineInfo.reflectDrawDir = lineInfo.dirVec;								// 反射方向を保存
+								//多段ヒット防止
+								lineInfo._noHitFrame = 5;				// 次の5フレームは無敵
+								lineInfo._lastHitChipX = hitChipX;		// 衝突したチップのX座標を保存
+								lineInfo._lastHitChipY = hitChipY;		// 衝突したチップのY座標を保存
+								Chara[playerIndex].hp = 0;				// プレイヤーのライフを0に設定
+								_isPause = true;						// ポーズ状態にする
+								_Pausecnt = 0;							// ポーズカウントをリセット
+								_effect.AddEffect(EFFECT_TYPE_POINT_1, lineInfo.bulletHitPos.x, lineInfo.bulletHitPos.y); // 弾ヒットエフェクトを追加
+								_music->StopAllReflectSE();
+								_music->PlaySE(SE_INSTANT_DEATH);
+								break;
+							}
+						case 79://壊せる壁
+							_mapData->SetMapChip(hitChipX, hitChipY, 0);// チップを0に置き換え
+							worldX = hitChipX * tileSize + tileSize / 2;  // チップの中心座標
+							worldY = hitChipY * tileSize + tileSize / 2;  // チップの中心座標
+							_effect.AddEffect(EFFECT_TYPE_POINT_9, worldX, worldY); // 壁破壊エフェクトを追加
+							_music->StopAllReflectSE();
+							_music->PlaySE(SE_GLASS_BREAK);
+							_shakeFrame = 5;	// 画面揺れのフレーム数を設定
+							_shakePower = 4.0f;	// 画面揺れの強さを設定
+							break;
+						case 42://スイッチ
+						case 43:
+							mapWidth = _mapData->GetWorldSizeW() / tileSize;
+							mapHeight = _mapData->GetWorldSizeH() / tileSize;
+							for(int y = 0; y < mapHeight; ++y)
+							{
+								for(int x = 0; x < mapWidth; ++x)
+								{
+									int chipNo = _mapData->CheckHitMapChip(x, y);
+									if(chipNo == 42)
+									{
+										_mapData->SetMapChip(x, y, 43);
+									}
+									if(chipNo == 43)
+									{
+										_mapData->SetMapChip(x, y, 42);
+									}
+								}
+							}
+							// チップ番号56～67を22～33に置き換え
+							mapWidth = _mapData->GetWorldSizeW() / tileSize;	// マップの幅（チップ数）
+							mapHeight = _mapData->GetWorldSizeH() / tileSize;	// マップの高さ（チップ数）
+							for (int y = 0; y < mapHeight; ++y)
+							{
+								for (int x = 0; x < mapWidth; ++x)
+								{
+									int chipNo = _mapData->CheckHitMapChip(x, y);	// チップ番号を取得
+									if (chipNo == 38)
+									{
+										int newChipNo = 40;
+										_mapData->SetMapChip(x, y, newChipNo);		// チップを置き換え
+
+									}
+									else if (chipNo == 40)
+									{
+										int newChipNo = 38;
+										_mapData->SetMapChip(x, y, newChipNo);		// チップを置き換え
+									}
+									else if (chipNo == 39)
+									{
+										int newChipNo = 41;
+										_mapData->SetMapChip(x, y, newChipNo);		// チップを置き換え
+									}
+									else if (chipNo == 41)
+									{
+										int newChipNo = 39;
+										_mapData->SetMapChip(x, y, newChipNo);		// チップを置き換え
+									}
+								}
+							}
+							_music->StopAllReflectSE();
+							_music->PlaySE(SE_SWITCH);
+							dot = VDot(lineInfo.dirVec, hitNormal);							// 入射ベクトルと法線の内積
+							reflect = VSub(lineInfo.dirVec, VScale(hitNormal, 2.0f * dot));	// 反射ベクトルの計算
+							lineInfo.dirVec = VNorm(reflect);										// 反射ベクトルを正規化
+							lineInfo._refcount++;													// 反射回数をカウント
+							lineInfo.reflectDrawDir = lineInfo.dirVec;								// 反射方向を保存
+							//多段ヒット防止
+							lineInfo._noHitFrame = 5;				// 次の5フレームは無敵
+							lineInfo._lastHitChipX = hitChipX;		// 衝突したチップのX座標を保存
+							lineInfo._lastHitChipY = hitChipY;		// 衝突したチップのY座標を保存
+							break;
+							//case 17: // 右上
+							//	lineInfo.dirVec = VNorm(VGet(1, -1, 0));
+							//	lineInfo.reflectDrawDir = lineInfo.dirVec;
+							//	lineInfo._noHitFrame = 5;
+							//	lineInfo._lastHitChipX = hitChipX;
+							//	lineInfo._lastHitChipY = hitChipY;
+							//	break;
+							//case 18: // 右下
+							//	lineInfo.dirVec = VNorm(VGet(1, 1, 0));
+							//	lineInfo.reflectDrawDir = lineInfo.dirVec;
+							//	lineInfo._noHitFrame = 5;
+							//	lineInfo._lastHitChipX = hitChipX;
+							//	lineInfo._lastHitChipY = hitChipY;
+							//	break;
+							//case 19: // 左下
+							//	lineInfo.dirVec = VNorm(VGet(-1, 1, 0));
+							//	lineInfo.reflectDrawDir = lineInfo.dirVec;
+							//	lineInfo._noHitFrame = 5;
+							//	lineInfo._lastHitChipX = hitChipX;
+							//	lineInfo._lastHitChipY = hitChipY;
+							//	break;
+							//case 20: // 左上
+							//	lineInfo.dirVec = VNorm(VGet(-1, -1, 0));
+							//	lineInfo.reflectDrawDir = lineInfo.dirVec;
+							//	lineInfo._noHitFrame = 5;
+							//	lineInfo._lastHitChipX = hitChipX;
+							//	lineInfo._lastHitChipY = hitChipY;
+							//	break;
+							//ワープの入口・出口
+						case 71:
+						case 105:
+							_music->StopAllReflectSE();
+							_music->PlaySE(SE_WARP);
+							_warpManager.WarpToOtherPoint(hitChipX, hitChipY, 71, 75, tileSize);// 71に当たったら75にワープ
+							_warpManager.WarpToOtherPoint(hitChipX, hitChipY, 105, 75, tileSize);
+							break;
+						case 72:
+						case 106:
+							_music->StopAllReflectSE();
+							_music->PlaySE(SE_WARP);
+							_warpManager.WarpToOtherPoint(hitChipX, hitChipY, 72, 76, tileSize);// 72に当たったら76にワープ
+							_warpManager.WarpToOtherPoint(hitChipX, hitChipY, 106, 76, tileSize);
+							break;
+						case 73:
+						case 107:
+							_music->StopAllReflectSE();
+							_music->PlaySE(SE_WARP);
+							_warpManager.WarpToOtherPoint(hitChipX, hitChipY, 73, 77, tileSize);// 73に当たったら77にワープ
+							_warpManager.WarpToOtherPoint(hitChipX, hitChipY, 107, 77, tileSize);
+							break;
+						case 74:
+						case 108:
+							_music->StopAllReflectSE();
+							_music->PlaySE(SE_WARP);
+							_warpManager.WarpToOtherPoint(hitChipX, hitChipY, 74, 78, tileSize);// 74に当たったら78にワープ
+							_warpManager.WarpToOtherPoint(hitChipX, hitChipY, 108, 78, tileSize);
+							break;
+						case 109:
+						case 110:
+							_music->StopAllReflectSE();
+							_music->PlaySE(SE_WARP);
+							_warpManager.WarpToOtherPoint(hitChipX, hitChipY, 109, 113, tileSize);// 74に当たったら78にワープ
+							_warpManager.WarpToOtherPoint(hitChipX, hitChipY, 110, 113, tileSize);
+							break;
+						case 111:
+						case 112:
+							_music->StopAllReflectSE();
+							_music->PlaySE(SE_WARP);
+							_warpManager.WarpToOtherPoint(hitChipX, hitChipY, 111, 114, tileSize);// 74に当たったら78にワープ
+							_warpManager.WarpToOtherPoint(hitChipX, hitChipY, 112, 114, tileSize);
+							break;
+							//ボスコア
+						case 92:
+						case 93:
+						case 94:
+						case 95:
+						case 96:
+						case 97:
+						case 98:
+						case 99:
+						case 100:
+							mapWidth = gMapData->GetWorldSizeW() / tileSize;
+							mapHeight = gMapData->GetWorldSizeH() / tileSize;
+							for(int y = 0; y < mapHeight; ++y)
+							{
+								for(int x = 0; x < mapWidth; ++x)
+								{
+									int chipNo = gMapData->CheckHitMapChip(x, y);
+									if(chipNo == 92 || chipNo == 93 || chipNo == 94 || chipNo == 95 || chipNo == 96 || chipNo == 97 || chipNo == 98 || chipNo == 99 || chipNo == 100)
+									{
+										gMapData->SetMapChip(x, y, 0);	// チップを0に置き換え
+										_bosskill = true;				// ボスキルフラグをセット
+									}
+								}
+							}
+							break;
+						case 84:
+						case 85:
+						case 86:
+						case 87:
+							mapWidth = _mapData->GetWorldSizeW() / tileSize;
+							mapHeight = _mapData->GetWorldSizeH() / tileSize;
+							for(int y = 0; y < mapHeight; ++y)
+							{
+								for(int x = 0; x < mapWidth; ++x)
+								{
+									int chipNo = _mapData->CheckHitMapChip(x, y);
+									if(chipNo == 84 || chipNo == 85 || chipNo == 86 || chipNo == 87 || chipNo == 101)
+									{
+										_mapData->SetMapChip(x, y, 0);	// チップを0に置き換え
+									}
+								}
+							}
+							_music->PlaySE(SE_BOSS_CORE);//コア取得BGM再生
+							break;
+						case 88:
+						case 89:
+						case 90:
+						case 91:
+							mapWidth = _mapData->GetWorldSizeW() / tileSize;
+							mapHeight = _mapData->GetWorldSizeH() / tileSize;
+							for(int y = 0; y < mapHeight; ++y)
+							{
+								for(int x = 0; x < mapWidth; ++x)
+								{
+									int chipNo = _mapData->CheckHitMapChip(x, y);
+									if(chipNo == 88 || chipNo == 89 || chipNo == 90 || chipNo == 91 || chipNo == 102)
+									{
+										_mapData->SetMapChip(x, y, 0);	// チップを0に置き換え
+									}
+								}
+							}
+							_music->PlaySE(SE_BOSS_CORE);//コア取得BGM再生
+							break;
+						default: //通常の反射壁
+							//反射ベクトルの計算: R = I - 2(N・I)N
+							dot = VDot(lineInfo.dirVec, hitNormal);							// 入射ベクトルと法線の内積
+							reflect = VSub(lineInfo.dirVec, VScale(hitNormal, 2.0f * dot));	// 反射ベクトルの計算
+							lineInfo.dirVec = VNorm(reflect);										// 反射ベクトルを正規化
+							lineInfo._refcount++;													// 反射回数をカウント
+							lineInfo.reflectDrawDir = lineInfo.dirVec;								// 反射方向を保存
+							//多段ヒット防止
+							lineInfo._noHitFrame = 5;				// 次の5フレームは無敵
+							lineInfo._lastHitChipX = hitChipX;		// 衝突したチップのX座標を保存
+							lineInfo._lastHitChipY = hitChipY;		// 衝突したチップのY座標を保存
+							mapWidth = 0;							// 初期化
+							mapHeight = 0;							// 初期化
+							_effect.AddEffect(EFFECT_TYPE_POINT_1, lineInfo.bulletHitPos.x, lineInfo.bulletHitPos.y); // 弾ヒットエフェクトを追加
+							_music->StopAllReflectSE();
+							_music->PlaySE(SE_REFLECT);
+							break;
+						}
+					}
+				}
+				else 
+				{
+					lineInfo.startPos = nextPos;//衝突がない場合は位置を更新
+				}
+				
+				//反射回数が3回以上なら終了し、プレイヤーをテレポート
+				if (lineInfo._refcount >= 3)
+				{
+					// ワープ一時停止中は通常のテレポート処理を行わない
+					if(!_warpManager._warpInfo._warpPauseActive)
+					{
+						VECTOR finalPos = lineInfo.startPos;	// 最終位置を現在の線の位置に設定
+						//VECTOR finalPos = lineInfo.startPos;	// 最終位置を現在の線の位置に設定
+						lineInfo._isActive = false;				// 線を非アクティブにする
+
+						// プレイヤーをテレポート
+						if(Chara[playerIndex].type == CHARA_TYPE_PLAYER1)
+						{
+							VECTOR finalPos = VAdd(lineInfo.startPos, VScale(lineInfo.dirVec, LINE_LENGTH));// 最終位置を線の先端に設定
+
+							// キャラのサイズ分だけずらす
+							int frameId = SearchFrame(tblMotion[Chara[playerIndex].motId].item[Chara[playerIndex].motcnt].frameId);
+							int charaW = tblFrame[frameId].w;
+							int charaH = tblFrame[frameId].h;
+
+							Chara[playerIndex].x = (int)finalPos.x;	// プレイヤーをテレポート
+							Chara[playerIndex].y = (int)finalPos.y;	// プレイヤーをテレポート
+
+							// tp直後の当たり判定
+							MYRECT rc = GetHitRectFromChara(playerIndex);
+
+							// マップチップとの重なり判定
+							MapData::HITSLIDE hitSlide = _mapData->IsHitBox(rc.x, rc.y, rc.w, rc.h, 0, 0);
+
+							int mx = 0;
+							int my = 0;
+
+							// X方向とY方向の重なり量で押し出し方向を決定
+							if(hitSlide.hit != 0)
+							{
+
+								// X方向とY方向の重なり量で押し出し方向を決定
+								if(std::abs(hitSlide.slide_x) > std::abs(hitSlide.slide_y))
+								{
+									// X方向の重なりが大きい場合は、X方向に押し出す
+									if(hitSlide.slide_x > 0)
+									{
+										mx = charaW;	// 右方向に押し出す
+									}
+									else
+									{
+										mx = -charaW;	// 左方向に押し出す
+									}
+									my = 0;			// Y方向は押し出さない
+								}
+								else
+								{
+									// Y方向の重なりが大きい場合は、Y方向に押し出す
+									if(hitSlide.slide_y > 0)
+									{
+										my = charaH;	// 下方向に押し出す
+									}
+									else
+									{
+										my = -charaH;	// 上方向に押し出す
+									}
+									mx = 0;			// X方向は押し出さない
+								}
+								// 押し出しを複数回試す
+								for(int n = 0; n < 8; n++)
+								{
+									if(CheckCharaMove(playerIndex, mx, my) == 0)
+										break;
+								}
+							}
+							Chara[playerIndex].controlmode = 0;	// テレポート後はコントロールモードを無効化
+							break;
+						}
+					}
+					lineInfo._refcount = 0;	// 反射回数をリセット
+					break;
+				}
+				// プレイヤーのライフが0以下なら線を消す
+				if(Chara[playerIndex].hp<=0)
+				{
+					lineInfo._isActive = false;			// 線を非アクティブにする
+					Chara[playerIndex].controlmode = 0;	// コントロールモードを無効化
+					lineInfo._refcount = 0;				// 反射回数をリセット
+				}
+			}
+		}
+	}
+	_warpManager.IsWarpActive();
+	stickInfo._wasActive = stickActive;	// スティックの状態を更新
+
+	// ギミック反射フラグのリセット（次フレームでマップチップ処理を再開）
+	if(lineInfo._lastHitChipX == -1 && lineInfo._lastHitChipY == -1 && lineInfo._noHitFrame <= 0) 
+	{
+		// 無敵フレームが終了したらギミック反射フラグをリセット
+		lineInfo._lastHitChipX = 0;// X座標をリセット
+		lineInfo._lastHitChipY = 0;// Y座標をリセット
+	}
+}
+
+
+// 反射予測線の座標列を計算
+void SceneGameMain::CalcReflectPredictionLine(std::vector<VECTOR>& outPoints, int maxRefCount)
+{
+	outPoints.clear();// 出力配列をクリア
+
+	// プレイヤー座標取得
+	VECTOR startPos=VGet(0,0,0);// 開始位置
+	for(int i = 0; i < CHARA_MAX; i++)
+	{
+		if(Chara[i].type == CHARA_TYPE_PLAYER1&&!_cam._CameraMove)
+		{
+			int frameId = SearchFrame(tblMotion[Chara[i].motId].item[Chara[i].motcnt].frameId);	// モーションのフレームIDを取得
+			int playerW = tblFrame[frameId].w;													// プレイヤー画像の幅
+			int playerH = tblFrame[frameId].h;													// プレイヤー画像の高さ
+			startPos = VGet(
+				Chara[i].x - tblFrame[frameId].cx + playerW / 2,	// プレイヤーのX座標を中心に調整		
+				Chara[i].y - tblFrame[frameId].cy + playerH / 2,	// プレイヤーのY座標を中心に調整
+				0.0f
+			);
+			break;
+		}
+	}
+
+	// スティック方向
+	float stickX = gPad._m[0]._dirX;								// スティックのX成分
+	float stickY = gPad._m[0]._dirY;								// スティックのY成分
+	float threshold = 10.0f;										// スティックの倒れ具合の閾値
+	float maxThreshold = 100.0f;
+	float stickLen = sqrtf(stickX * stickX + stickY * stickY);		// スティックの長さ
+
+	VECTOR dirVec = VNorm(VGet(stickX, stickY, 0.0f));			// 逆方向
+
+	// スティックが最大まで倒されている場合は現在の方向を使用
+	if(stickLen >= maxThreshold)
+	{
+		dirVec = VNorm(VGet(stickX, stickY, 0.0f));
+	}
+	// スティックが閾値以上で最大未満の場合、または離されている場合は保持された角度を使用
+	else if(stickInfo._lastAngleRad != 0.0f)
+	{
+		dirVec = VNorm(VGet(cosf(stickInfo._lastAngleRad), sinf(stickInfo._lastAngleRad), 0.0f));
+	}
+	else
+	{
+		// 角度が保持されていない場合は予測線を描画しない
+		return;
+	}
+
+	VECTOR curPos = startPos;		// 現在位置
+	VECTOR curDir = dirVec;			// 現在の進行方向
+	int tileSize = 64;				// マップチップのサイズ
+	int refCount = 0;				// 反射回数
+	float bulletRadius = 10.0f;		// 弾の半径（実際の弾と同じサイズ）
+	outPoints.push_back(curPos);	// 開始点を追加
+
+	while(refCount < maxRefCount)
+	{
+		// 線分を進めて壁に当たるまで
+		bool hit = false;		// 壁に当たったかどうか
+		VECTOR nextPos;			// 次の位置
+		VECTOR hitNormal;		// 衝突時の法線
+		int steps = 3500;		// 予測線の長さ
+		for(int s = 1; s < steps; ++s)
+		{
+			nextPos = VAdd(curPos, VScale(curDir, (float)s));			// 次の位置を計算
+
+			// 周辺のタイルをチェック（弾の半径を考慮）
+			int leftTile = (int)((nextPos.x - bulletRadius) / tileSize);	// 左側のタイル
+			int rightTile = (int)((nextPos.x + bulletRadius) / tileSize);	// 右側のタイル
+			int topTile = (int)((nextPos.y - bulletRadius) / tileSize);		// 上側のタイル
+			int bottomTile = (int)((nextPos.y + bulletRadius) / tileSize);	// 下側のタイル
+
+			// 範囲制限
+			leftTile = max(0, leftTile);											// 左端のタイルを0に制限
+			rightTile = min(rightTile, _mapData->GetWorldSizeW() / tileSize - 1);	// 右端のタイルを制限
+			topTile = max(0, topTile);												// 上端のタイルを0に制限
+			bottomTile = min(bottomTile, _mapData->GetWorldSizeH() / tileSize - 1);	// 下端のタイルを制限
+
+			// タイル検索
+			for(int ty = topTile; ty <= bottomTile; ty++)
+			{
+				for(int tx = leftTile; tx <= rightTile; tx++)
+				{
+					int chipType = _mapData->CheckHitMapChip(tx, ty);			// チップ番号を取得
+					int collisionType = _mapData->GetCollisionType(chipType);	// チップの当たり判定タイプを取得
+					if(chipType != 0 && collisionType != 4)
+					{
+						float tileX = tx * tileSize;// タイルの左上X座標
+						float tileY = ty * tileSize;// タイルの左上Y座標
+
+						// 円と矩形の当たり判定（弾の半径を使用）
+						if(IsHitRectCircle((int)nextPos.x, (int)nextPos.y, (int)bulletRadius,
+							tileX, tileY, tileSize, tileSize))
+						{
+							hit = true;
+							// 法線計算（簡易:上下左右のみ）
+							float dx = nextPos.x - tx * tileSize - tileSize / 2;
+							float dy = nextPos.y - ty * tileSize - tileSize / 2;
+							if(fabs(dx) > fabs(dy))
+							{
+								hitNormal = VGet((dx > 0) ? 1 : -1, 0, 0);
+							}
+							else
+							{
+								hitNormal = VGet(0, (dy > 0) ? 1 : -1, 0);
+							}
+							goto exit_tile_loop;	// 二重ループを抜ける
+						}
+					}
+				}
+			}
+
+			// ギミックとの衝突判定を追加
+			bool gimmickHit = false;
+
+			for(int g = 0; g < gimmick::MAX_GIMMICK; g++)
+			{
+				if(!_gimmick.gimmickInfo[g].active || _gimmick.gimmickInfo[g].type == GIMMICK_TYPE_NONE) continue;
+
+				// ギミックの当たり判定矩形を取得
+				MYRECT gimmickRect = _gimmick.GetGimmickRect(g);
+
+				// 円と矩形の当たり判定（弾の半径を使用）
+				if(IsHitRectCircle((int)nextPos.x, (int)nextPos.y, (int)bulletRadius,
+					gimmickRect.x, gimmickRect.y, gimmickRect.w, gimmickRect.h))
+				{
+					// ギミックが反射可能な場合のみ衝突とする
+					if(_gimmick.gimmickInfo[g].canReflect)
+					{
+						gimmickHit = true;
+						hit = true;
+
+						// ギミックとの衝突時の法線を計算
+						hitNormal = _gimmick.CalculateReflectionNormal(g, nextPos);
+						break;
+					}
+				}
+			}
+
+			if(gimmickHit) break;  // ギミックに当たったらループを抜ける
+		}
+
+		exit_tile_loop:					// ラベル：二重ループを抜けるためのもの
+		outPoints.push_back(nextPos);	// 次の位置を追加
+		if(!hit) break;					// 壁に当たらなかったら終了
+
+		// 反射ベクトル
+		float dot = VDot(curDir, hitNormal);							// 入射ベクトルと法線の内積
+		curDir = VNorm(VSub(curDir, VScale(hitNormal, 2.0f * dot)));	// 反射ベクトルを計算して正規化
+		curPos = nextPos;												// 位置を更新
+		refCount++;														// 反射回数をカウント
+	}
+}
+
+
+// キャラの計算処理
+void SceneGameMain::ProcessCharacter()
+{
+	static int prevControlMode = 0;// 前回のコントロールモードを保存する変数
+	static int stickModeEffect = -1;
+	for(int i = 0; i < CHARA_MAX; i++)
+	{
+		if(Chara[i].type == CHARA_TYPE_PLAYER1) 
+		{
+			// 0→1になった瞬間を検出
+			if(prevControlMode != 1 && Chara[i].controlmode == 1)
+			{
+				_lastStickModeX = Chara[i].x;// スティックモード開始時の位置を保存
+				_lastStickModeY = Chara[i].y;// スティックモード開始時の位置を保存
+				// スティックモード開始時にエフェクトを追加
+				if(!lineInfo._isActive) 
+				{
+					stickModeEffect = _effect.AddEffect(EFFECT_TYPE_POINT_8, Chara[i].x, Chara[i].y);
+				}
+			}
+			// スティックモード中はエフェクトの位置をキャラクターに追従させる
+			else if(Chara[i].controlmode == 1 && stickModeEffect != -1&&!lineInfo._isActive)
+			{
+				// エフェクトの位置をキャラクターの現在位置に更新
+				_effect.UpdateEffectPosition(stickModeEffect, Chara[i].x, Chara[i].y);
+			}
+			else if(Chara[i].controlmode == 0|| lineInfo._isActive)
+			{
+				_effect.DeleteEffect(stickModeEffect);
+				stickModeEffect = -1;
+			}
+			prevControlMode = Chara[i].controlmode;// 前回のコントロールモードを保存
+		}
+	}
+
+	CheckCharaStand();				// キャラの着地判定
+	CheckCharaItemHit(_StageNo);	// キャラとアイテムの当たり判定
+	if(!lineInfo._isActive) 
+	{
+		CheckCharaEnemyHit();		// キャラと敵の当たり判定
+	}
+	_items.CheckItemEnemyHit();
+	CheckCharaMotion();				// キャラのモーション計算
+	CheckCharaRefrect();			// キャラの反射計算
+	CheckCharaRespawn();			// キャラのリスポーン判定
+			
+}
+
+// 逆方向スティックラインの終点を計算
+void SceneGameMain::CalcReverseStickLine(int& outX, int& outY)
+{
+	// プレイヤー座標をベクトルで取得
+	VECTOR playerPos = VGet(0, 0, 0);
+	for (int i = 0; i < CHARA_MAX; i++) 
+	{
+		if (Chara[i].type == CHARA_TYPE_PLAYER1)
+		{
+			playerPos = VGet((float)Chara[i].x, (float)Chara[i].y, 0.0f);// プレイヤーの位置を取得
+			break;
+		}
+	}
+
+	// スティック入力ベクトル
+	VECTOR stickVec = VGet(gPad._dirX, gPad._dirY, 0.0f);	// スティックのX成分とY成分をベクトルに変換
+	float threshold = 10.0f;								// スティックの倒れ具合の閾値
+	float maxThreshold = 100.0f;							// スティックの最大閾値
+	float stickLen = VSize(stickVec);						// スティックの長さを計算
+	bool stickActive = (stickLen > threshold);				// スティックが閾値を超えているかどうか
+
+	// スティックが最大まで倒されている場合は現在の方向を使用
+	if(stickLen >= maxThreshold)
+	{
+		// 逆方向ベクトル
+		VECTOR invVec = VScale(VNorm(VScale(stickVec, 1.0f)), 50.0f);	// 正規化×長さ
+		VECTOR endPos = VAdd(playerPos, invVec);						// プレイヤー位置に逆方向ベクトルを加算して終点を計算
+		outX = (int)endPos.x;			// 終点のX座標を整数に変換
+		outY = (int)endPos.y;			// 終点のY座標を整数に変換
+	}
+	else
+	{
+		// スティックが最大まで倒されていない場合で、保持された角度があれば使用
+		if(stickInfo._lastAngleRad != 0.0f)
+		{
+			// 保持された角度から方向ベクトルを計算
+			VECTOR dirVec = VGet(cosf(stickInfo._lastAngleRad), sinf(stickInfo._lastAngleRad), 0.0f);
+			VECTOR invVec = VScale(VNorm(dirVec), 50.0f);	// 正規化×長さ
+			VECTOR endPos = VAdd(playerPos, invVec);		// プレイヤー位置に方向ベクトルを加算
+			outX = (int)endPos.x;
+			outY = (int)endPos.y;
+		}
+		else
+		{
+			// 角度が保存されていない場合はプレイヤー位置
+			outX = (int)playerPos.x;
+			outY = (int)playerPos.y;
+		}
+	}
+}
+
+
+// ゲームオーバー処理
+void SceneGameMain::Gameeover()
+{
+	if(_isPause == true)
+	{
+		for(int i = 0; i < CHARA_MAX; i++)
+		{
+			if(Chara[i].type == CHARA_TYPE_PLAYER1)
+			{
+				if(Chara[i].Downpoint == 0)
+				{
+					if(_vigilanceCamera._globalVigilance < 100|| _playerkill)
+					{
+						_music->StopAllVoiceSE();
+						_music->PlaySE(SE_DAMAGE_DOWN_VOICE);
+					}
+					else if(_playerKill)
+					{
+						_music->PlaySE(SE_ATTACK_MISS);
+						_music->StopAllVoiceSE();
+						_music->PlaySE(SE_DAMAGE_DOWN_VOICE);
+					}
+					else if(INSTANT_DEATH) 
+					{
+						_music->PlaySE(SE_INSTANT_DEATH);
+					}
+					Chara[i].hp = 0;		// HPを0にする
+					Chara[i].Downpoint = 1; // ダウンモーション
+				}
+			
+				// ここで一度だけ加算
+				if(!_bosskill && !_deathCounted)
+				{
+					gGameRecorder.AddDeath();
+					gGameRecorder.AddDeathTime(_frameCount); // 死亡時のタイムも記
+					_deathCounted = true;
+				}
+
+				// 円形クローズ未開始なら開始
+				if(!_deathCircleStarted)
+				{
+					// プレイヤーの画面座標（カメラ中心スクリーン中央方式）
+					int sx = (int)(Chara[i].x - _cam._pos.x) + SCREEN_W / 2;
+					int sy = (int)(Chara[i].y - _cam._pos.y) + SCREEN_H / 2;
+
+					// 既に開きフェード中なら一旦終了させて上書き開始（必要なら判定で待機も可）
+					StartCircleClose(sx, sy, 45); // 45フレームで閉じる(調整可)
+					_deathCircleStarted = true;
+				}
+				break;
+			}
+		}
+
+		// 円が閉じ終わったらリスポーン（= 同シーン再生成）
+		if(_deathCircleStarted && IsCircleReveal() == 0)
+		{
+			if (_StageNo > 5 || _music != sSharedBGM) 
+			{
+				_music->StopBGM(); // 1～5の共有BGMは止めない
+			}
+			_isPause = false;
+			_deathCircleStarted = false;
+			_gameovercount = 0;
+
+			SceneBase* scene = new SceneGameMain(_respawn_x, _respawn_y, _respawn_flag, _StageNo);
+			ChangeScene(scene);
+		}
+	}
+}
+
+// ゲームクリア処理
+void SceneGameMain::Gameeclear()
+{
+	if (_gameclear_flag == 1)
+	{
+		// BGMを停止
+		_music->StopBGM();
+		_frameCount++;
+		SceneBase* scene = new SceneGameClear(); // 新しいゲームクリアを作成
+		ChangeScene(scene);
+	}
+
+	if(_bosskill)
+	{
+		if(_clearstep == 0) 
+		{
+			// クリアタイムを記録
+			gGameRecorder.AddClearTime(_frameCount);
+
+			// クリアタイム記録後、カウントをリセット（次回のため）
+			_frameCount = 0;
+
+			// フェードアウト開始や他の既存処理
+			ColorFadeOut(0, 0, 0, 10); // 例：フェードアウト
+			_clearstep++;
+		}
+		switch(_clearstep)//フェードアウト処理
+		{
+		case 0:
+		{
+			//フェードアウト開始
+			ColorFadeOut(0, 0, 0, 10);		// 60フレームでフェードアウト
+			_clearstep++;// ステップを進める
+		}
+		break;
+		case 1:
+		{
+			if(IsColorFade() == 0 && _bosskill)
+			{
+				// BGMを停止
+				_music->StopBGM();
+
+				SceneBase* scene = new SceneGameClear(); // 新しいゲームクリアを作成
+				ChangeScene(scene);
+			}
+		}
+		break;
+		}
+	}
+}
+
+// ゲームメインの計算処理
+void SceneGameMain::Process()
+{
+	if(!_bosskill)
+	{
+		_frameCount++;
+	}
+
+	_music->PlayBGM();
+
+	//デバッグ用
+	if(gPad._trg & PAD_INPUT_5)
+	{
+		if(stage_NO == 9) // 最終ステージならゲームクリア//ステージをついぁするごとに増やす
+		{
+			_gameclear_flag = 1;
+		}
+		//_bosskill = true;
+		_needStageLoad = true;
+	}
+
+	int i;
+	
+	// 点滅タイマーを更新
+	if(_isBlinking) 
+	{
+		_blinkTimer++;
+		if(_blinkTimer >= _blinkCycle) 
+		{
+			_blinkTimer = 0;  // タイマーをリセット
+		}
+	}
+
+	// 敵視野の点滅タイマーを更新
+	if(_enemyIsBlinking)
+	{
+		_enemyBlinkTimer++;
+		if(_enemyBlinkTimer >= _enemyBlinkCycle) 
+		{
+			_enemyBlinkTimer = 0;
+		}
+	}
+
+	// ゲームはPAUSE中ではないか？
+	if (_gamePause == 0)
+	{
+		int playerIndex = -1;
+		for(int i = 0; i < CHARA_MAX; i++) 
+		{
+			if(Chara[i].type == CHARA_TYPE_PLAYER1) 
+			{
+				playerIndex = i;
+				break;
+			}
+		}
+		// プレイヤーが存在すればUpdateControlを呼ぶ
+		if(playerIndex != -1) 
+		{
+			// Chara[playerIndex]はplayer型である必要があります
+			// もしplayer型でなければ、player型にキャストするか、player型でChara[]を管理してください
+			static_cast<player*>(&Chara[playerIndex])->UpdateControl();
+		}
+
+		_gimmick.Process();	// ギミックの計算処理
+		ProcessCharacter();	// キャラの計算処理
+		
+		_warpManager.UpdateWarpLines();// ワープ線を更新
+		_enemy.Process();	// 敵の計算処理
+		_enemy2.Process();	// 敵2の計算処理
+		_effect.Process();	// エフェクトの計算処理
+		_items.Process();	// アイテムの計算処理
+		_vigilanceCamera.Process();
+		_mapData->Process();
+
+		if (_needStageLoad)
+		{
+			// まだ円形フェード未開始なら開始
+			if (!_stageCircleStarted)
+			{
+				// プレイヤーの画面座標（カメラ中心スクリーン中央方式）
+				int sx = SCREEN_W / 2;
+				int sy = SCREEN_H / 2;
+				for (int i = 0; i < CHARA_MAX; i++)
+				{
+					if (Chara[i].type == CHARA_TYPE_PLAYER1)
+					{
+						sx = (int)(Chara[i].x - _cam._pos.x) + SCREEN_W / 2;
+						sy = (int)(Chara[i].y - _cam._pos.y) + SCREEN_H / 2;
+						break;
+					}
+				}
+				StartCircleClose(sx, sy, 45); // 45フレームで閉じる（調整可）
+				_stageCircleStarted = true;
+			}
+
+			// 円形フェードが完了したらシーン切り替え
+			if (_stageCircleStarted && IsCircleReveal() == 0)
+			{
+				gGameRecorder.AddClearTime(_frameCount);
+				_frameCount = 0;
+
+
+				// ここで5→6ステージ遷移時に共有BGMを停止
+				if (_StageNo == 5 && sSharedBGM) 
+				{
+					sSharedBGM->StopBGM();
+				}
+
+
+				_StageNo++;			// ステージ番号を進める
+				int resetX = 0;		// 初期X座標
+				int resetY = 0;		// 初期Y座標
+				int resetFlag = 0;	// リスポーンフラグを0にリセット
+
+				SceneBase* scene = new SceneGameMain(resetX, resetY, resetFlag, _StageNo);
+				ChangeScene(scene);
+				_stageChangeFrame = 0;
+				_stageCircleStarted = false;
+				_needStageLoad = false;
+			}
+		}
+		
+		
+	}
+
+	// デバック用
+	if (gPad._trg & PAD_INPUT_3) 
+	{	// [a]キーでコリジョン表示切替
+		_debugViewCollision = 1 - _debugViewCollision;	// 0と1を入れ替える
+	}
+	
+	//押しながら上下左右でカメラ位置移動
+	if (gPad._key & PAD_INPUT_6) 
+	{	
+		_cam._CameraMove = true;
+		int speed = 18;
+		if (gPad._key & PAD_INPUT_LEFT)		{ _cam._pos.x -= speed; }
+		if (gPad._key & PAD_INPUT_RIGHT)	{ _cam._pos.x += speed; }
+		if (gPad._key & PAD_INPUT_UP)		{ _cam._pos.y -= speed; }
+		if (gPad._key & PAD_INPUT_DOWN)		{ _cam._pos.y += speed; }
+	}
+	else
+	{
+		_cam._CameraMove = false;
+	}
+	
+	_warpManager.WarpCamMove();
+	// カメラ処理を呼ぶ
+	_cam.Process();
+
+	// 円形リビール進行中はプレイヤー位置へ中心を追従
+	if(IsCircleReveal())
+	{
+		for(int i = 0; i < CHARA_MAX; i++) 
+		{
+			if(Chara[i].type == CHARA_TYPE_PLAYER1)
+			{
+				int sx = (int)(Chara[i].x - _cam._pos.x) + SCREEN_W / 2;
+				int sy = (int)(Chara[i].y - _cam._pos.y) + SCREEN_H / 2;
+				SetCircleRevealCenter(sx, sy);
+				break;
+			}
+		}
+	}
+
+	// 黒一面(=255) かつ 未開始 かつ 死亡クローズ演出中でない時のみ再オープン
+	if(!_deathCircleStarted && GetColorMaskA() == 255 && IsCircleReveal() == 0) 
+	{
+		int sx = SCREEN_W / 2;
+		int sy = SCREEN_H / 2;
+		for(int i = 0; i < CHARA_MAX; i++) 
+		{
+			if(Chara[i].type == CHARA_TYPE_PLAYER1) 
+			{
+				sx = (int)(Chara[i].x - _cam._pos.x) + SCREEN_W / 2;
+				sy = (int)(Chara[i].y - _cam._pos.y) + SCREEN_H / 2;
+				break;
+			}
+		}
+		ColorMask(0, 0, 0, 255);
+		StartCircleReveal(sx, sy, 60, 0.f);
+	}
+
+	// ゲームクリア処理
+	Gameeclear();
+
+	// ゲームオーバー処理
+	Gameeover();
+}
+
+
+
+// ゲームメインの描画処理
+void SceneGameMain::Draw()
+{
+	int i;
+	int x;
+	int y;
+
+	// ここでcollisionTypeを取得
+	int collisionType = _mapData->GetCollisionType(lineInfo.hitChipType);
+
+	if(_shakeFrame > 0)
+	{
+		_shakeOffsetX = (rand() % 100 / 100.0f - 0.5f) * 2 * _shakePower;
+		_shakeOffsetY = (rand() % 100 / 100.0f - 0.5f) * 2 * _shakePower;
+		_shakeFrame--;
+	}
+	else 
+	{
+		_shakeOffsetX = 0.0f;
+		_shakeOffsetY = 0.0f;
+	}
+	// カメラ座標に加算
+	_cam._pos.x += _shakeOffsetX;
+	_cam._pos.y += _shakeOffsetY;
+
+	// カメラのView行列で、画面上の座標を計算（View座標）
+	MATRIX	mView = _cam.GetViewMatrix();
+
+	// 背景
+	{
+		// 画像の中心位置が基底位置になるので、(0,0)が画像の左上になるように、ワールド座標を計算
+		int bgSize_w = 1920, bgSize_h = 1080;
+		// カメラの中心座標に背景の中心を合わせる
+		VECTOR world = VGet(_cam._pos.x, _cam._pos.y, 0);
+
+		// ステージ番号は _StageNo を正とする（stage_NO を使わない）
+		const int stageForBg = _StageNo;
+
+		// 簡易デバッグ表示（ステージと背景ハンドル）
+		DrawFormatString(8, 8, GetColor(255, 255, 0), "Stage=%d bg1=%d bg2=%d", stageForBg, _cgBg, _cgBg2);
+
+		if (stageForBg <= 5)
+		{
+			MyDrawModiGraph(mView, world, 1.f, 0.f, bgSize_w, bgSize_h, _cgBg);
+		}
+		else if (stageForBg >= 6 && stageForBg <= 10)
+		{
+			// 読み込み失敗時は bg1 にフォールバック
+			const int handle = (_cgBg2 != -1) ? _cgBg2 : _cgBg;
+			MyDrawModiGraph(mView, world, 1.f, 0.f, bgSize_w, bgSize_h, handle);
+		}
+	}
+
+	
+	// マップ描画
+	_mapData->Draw(mView);
+	_items.Draw(mView);						// アイテム描画
+	_vigilanceCamera.Draw(mView);
+
+	// キャラ描画
+	for (i = 0; i < CHARA_MAX; i++)
+	{
+		if (Chara[i].type != CHARA_TYPE_NONE)
+		{// 線がアクティブなときは透明で描画
+			if (lineInfo._isActive|| _warpManager._warpInfo._warpPauseActive)
+			{
+				SetDrawBlendMode(DX_BLENDMODE_ALPHA, 0); // 透明度0/255
+			}
+			// キャラのモーションフレームから情報を得る
+			int frameId = SearchFrame(tblMotion[Chara[i].motId].item[Chara[i].motcnt].frameId);
+			int cgId = tblFrame[frameId].cgId;
+
+			// 左右反転するか？
+			if (tblMotion[Chara[i].motId].mirror_lr == 0)
+			{
+				// しない
+				// 描画位置は、基点分ずらした場所
+				x = Chara[i].x - tblFrame[frameId].cx;
+				y = Chara[i].y - tblFrame[frameId].cy;
+				
+				// ※このx,yはDrawGraph()用に画像の左上になるので、MyDrawModiGraph()の中心位置には合わない
+
+				VECTOR world = VGet(x, y, 0);
+				// 画像の中心をworld座標とするので、サイズ/2だけずらす
+				world.x += tblFrame[frameId].w / 2;
+				world.y += tblFrame[frameId].h / 2;
+				MyDrawModiGraph(mView, world, 1.f, 0.f, tblFrame[frameId].w, tblFrame[frameId].h, _cgChara[cgId]);
+			}
+			else
+			{
+				// する
+				// 描画位置は、左右反転してから基点分ずらした場所
+				x = Chara[i].x - (tblFrame[frameId].w - tblFrame[frameId].cx);
+				y = Chara[i].y - tblFrame[frameId].cy;
+				
+				// ※このx,yはDrawGraph()用に画像の左上になるので、MyDrawModiGraph()の中心位置には合わない
+
+				VECTOR world = VGet(x, y, 0);
+				// 画像の中心をworld座標とするので、サイズ/2だけずらす
+				world.x += tblFrame[frameId].w / 2;
+				world.y += tblFrame[frameId].h / 2;
+				MyDrawTurnModiGraph(mView, world, 1.f, 0.f, tblFrame[frameId].w, tblFrame[frameId].h, _cgChara[cgId]);
+			}
+
+			if (lineInfo._isActive) 
+			{
+				SetDrawBlendMode(DX_BLENDMODE_NOBLEND, 0); // 元に戻す
+			}
+		}
+	}
+	_effect.Draw(mView);					// エフェクト描画
+	_enemy.Draw(mView);						// 敵描画
+	_effect.DrawForegroundEffects(mView);
+	_enemy2.Draw(mView);					// 敵2描画
+	
+	
+	//デバッグ用
+	if (_debugViewCollision != 0)
+	{
+		// デバック用：当たり判定描画(地形/キャラ側)
+		SetDrawBlendMode(DX_BLENDMODE_ALPHA, 128);		// 半透明描画指定
+		{
+			for (i = 0; i < CHARA_MAX; i++)
+			{
+				if (Chara[i].type != CHARA_TYPE_NONE)
+				{
+					// キャラの当たり判定を取り出す
+					MYRECT rc = GetHitRectFromChara(i);
+
+					// 矩形描画
+					MyDrawBox(mView, rc.x, rc.y, rc.x + rc.w, rc.y + rc.h, GetColor(0, 255, 0), TRUE);
+				}
+			}
+		}
+		SetDrawBlendMode(DX_BLENDMODE_NOBLEND, 0);		// 不透明描画指定
+
+		// デバック用：当たり判定描画(モーション側)
+		SetDrawBlendMode(DX_BLENDMODE_ALPHA, 128);		// 半透明描画指定
+		{
+			// 当たり判定色テーブル
+			int tblColor[] = 
+			{
+				0,						// CHARA_HITRECT_TYPE_NONE
+				GetColor(255,0,0),		// CHARA_HITRECT_TYPE_ATTACK	1
+				GetColor(0,0,255),		// CHARA_HITRECT_TYPE_DAMAGE	2
+				GetColor(255,0,255),	// CHARA_HITRECT_TYPE_GET		3
+			};
+
+			for (i = 0; i < CHARA_MAX; i++) 
+			{
+				if (Chara[i].type != CHARA_TYPE_NONE)
+				{
+					// キャラのモーションフレームから情報を得る
+					int frameId = SearchFrame(tblMotion[Chara[i].motId].item[Chara[i].motcnt].frameId);
+					// 当たり判定の数分ループ
+					int ii;
+					for (ii = 0; ii < CHARA_HITRECT_NUM; ii++)
+					{
+						int type = tblFrame[frameId].hit[ii].type;
+						if (type != CHARA_HITRECT_TYPE_NONE) 
+						{
+							// 当たり判定矩形を取り出す
+							MYRECT rc = GetHitRectFromFrame(frameId, ii, Chara[i].x, Chara[i].y, tblMotion[Chara[i].motId].mirror_lr);
+
+							// 矩形描画
+							MyDrawBox(mView, rc.x, rc.y, rc.x + rc.w, rc.y + rc.h, tblColor[type], TRUE);
+						}
+					}
+				}
+			}
+		}
+		SetDrawBlendMode(DX_BLENDMODE_NOBLEND, 0);// 不透明描画指定
+	}
+
+
+	////デバック用
+	////スティックの角度表示
+	//{
+	//	char sz[64];
+	//	sprintf(sz, "Stick Angle: %.1f deg", stickInfo._angleDeg);
+	//	DrawFormatString(8, 200, GetColor(255, 255, 0), sz);
+	//}
+
+	////デバック用
+	////反射回数の表示
+	//{
+	//	char sz[64];
+	//	sprintf(sz, "Reflect Count: %d", lineInfo._refcount);
+	//	DrawFormatString(8, 220, GetColor(255, 128, 128), sz);
+	//}
+
+
+	//反射予測線の描画（デバッグ用：：必要におうじて）
+	for(int i = 0; i < CHARA_MAX; i++)
+	{
+		if(Chara[i].controlmode == 1)
+		{
+			if(lineInfo._isActive == false&& _warpManager._warpInfo._warpPauseActive==false)
+			{
+				std::vector<VECTOR> reflectLine;			// 反射予測線の頂点リスト
+				CalcReflectPredictionLine(reflectLine, 1);	// デバッグ用最大3回反射　１くらいで十分
+
+				SetDrawBlendMode(DX_BLENDMODE_ADD, 255);	// 半透明
+				for(size_t i = 1; i < reflectLine.size(); ++i)
+				{
+					VECTOR p0 = VTransform(reflectLine[i - 1], mView);								// 画面座標に変換
+					VECTOR p1 = VTransform(reflectLine[i], mView);									// 画面座標に変換
+					DrawLine((int)p0.x, (int)p0.y, (int)p1.x, (int)p1.y, GetColor(255, 255, 0), 2);	// 緑色
+				}
+				SetDrawBlendMode(DX_BLENDMODE_NOBLEND, 0);// 元に戻す
+			}
+		}
+	}
+	
+	_gimmick.Draw(mView);			// ギミック描画
+	_warpManager.DrawWarpLines(mView);	// ワープポイント間の点線を描画
+	_vigilanceCamera.DrawVigilanceScreenEdge();		// 警戒度に応じた画面縁の点滅描画
+	gGameRecorder.Draw();
+}

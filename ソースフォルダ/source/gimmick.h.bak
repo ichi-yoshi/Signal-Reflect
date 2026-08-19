@@ -1,0 +1,67 @@
+#pragma once
+#include "DxLib.h"
+#include "mymath.h"
+
+#define PT_GIMMICK 10
+#define PT_GIMMICK_ALLNUM 100 // エフェクトの全パターン枚数
+
+class gimmick
+{
+public:
+	gimmick();
+	virtual ~gimmick();
+	void	Input();// 入力
+	void	Process();	// 処理
+	void	Draw(const DxLib::MATRIX& mView);
+
+	int  AddGimmick(int type, int _x, int _y, int arrow);	// arrowは-1:左, 1:右
+	int _cgGimmick[PT_GIMMICK_ALLNUM];						// エフェクトの画像ハンドル
+
+	void DeleteGimmick(int index);							// ギミック削除
+
+	void GimmickChangeMotion(int index, int motion);		// エフェクトのモーションを変更
+	void CheckGimmickMotion();								// エフェクトのモーションチェック
+	MYRECT GetGimmickRect(int index)  const;				// 指定インデックスの当たり判定矩形を返す
+
+	void CheckBulletGimmickHit();											// 弾とギミックの当たり判定
+	void ProcessReflection(int gimmickIndex, VECTOR bulletPos);				// ギミックでの反射処理
+	void ProcessEnemyBulletReflection(int gimmickIndex, int bulletIndex, VECTOR bulletPos);	// 敵の弾の反射処理
+	VECTOR CalculateReflectionNormal(int gimmickIndex, VECTOR bulletPos);	// ギミックとの衝突時の法線ベクトルを計算
+
+	int GetGimmickCount()const;								// ギミックの数を返す
+
+	static const int MAX_GIMMICK = 100;
+
+#define GIMMICK_TYPE_NONE 0			// エフェクト無し
+#define GIMMICK_TYPE_POINT_1 11
+#define GIMMICK_TYPE_POINT_2 12
+#define GIMMICK_TYPE_POINT_3 13
+#define GIMMICK_TYPE_POINT_4 14
+#define GIMMICK_TYPE_POINT_5 15
+#define GIMMICK_TYPE_POINT_6 16
+
+	struct GimmickData
+	{
+		int type;
+		int x, y;
+		int w, h;
+		int hx, hy, hw, hh; // 当たり判定(配置座標からの差分)
+		int imageHandle;
+		bool active;
+		int animcnt;				// アニメーションカウンタ。0～
+		int motId;					// モーションID。 MOTION_xxxx_xxxxx
+		int motcnt;					// モーションカウンタ。0～
+		int arrow;       // 向き。左 = -1, 右 = 1
+		bool canReflect; // 反射可能フラグ
+		bool isPaused;				// 停止状態フラグ
+		int pauseTimer;				// 停止時間カウンタ
+		int pauseDuration;			// 停止継続時間（フレーム数）
+	};
+	GimmickData gimmickInfo[MAX_GIMMICK];
+
+protected:
+	// エフェクトタイプ毎の描画位置調整を取得
+	//void GetDrawOffset(int type, int& offsetX, int& offsetY, int frameCount);
+};
+
+
